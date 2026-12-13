@@ -1,0 +1,53 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run unit tests
+        run: go test -race ./...
+
+      - name: Cross-compile binaries
+        run: |
+          mkdir -p dist
+          CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/fj-desktop-linux-amd64 .
+          CGO_ENABLED=0 GOOS=linux   GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/fj-desktop-linux-arm64 .
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/fj-desktop-windows-amd64.exe .
+          CGO_ENABLED=0 GOOS=darwin  GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/fj-desktop-darwin-amd64 .
+          CGO_ENABLED=0 GOOS=darwin  GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/fj-desktop-darwin-arm64 .
+
+      - name: Build Debian (.deb) packages
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          chmod +x packaging/linux-deb/build-deb.sh
+          BIN_PATH=dist/fj-desktop-linux-amd64 OUT_DIR=dist ./packaging/linux-deb/build-deb.sh "${VERSION}" amd64
+          BIN_PATH=dist/fj-desktop-linux-arm64 OUT_DIR=dist ./packaging/linux-deb/build-deb.sh "${VERSION}" arm64
+
+      - name: Generate SHA256 checksums
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

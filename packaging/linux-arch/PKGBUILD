@@ -1,0 +1,41 @@
+# Maintainer: Yori Syahputra <https://github.com/YoriSyahputra/FJ-Desktop>
+pkgname=fj-desktop
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Daemon DNS Sinkhole lokal dan sensor browser anti-judi online (judol)"
+arch=('x86_64' 'aarch64')
+url="https://github.com/YoriSyahputra/FJ-Desktop"
+license=('MIT')
+depends=('glibc' 'libcap')
+makedepends=('go')
+install=fj-desktop.install
+source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+  cd "FJ-Desktop-${pkgver}"
+  export CGO_ENABLED=0
+  go build -trimpath -ldflags="-s -w" -o fj-desktop .
+}
+
+package() {
+  cd "FJ-Desktop-${pkgver}"
+
+  install -Dm755 fj-desktop "${pkgdir}/usr/bin/fj-desktop"
+  install -Dm644 packaging/linux-deb/fj-desktop.service \
+    "${pkgdir}/usr/lib/systemd/system/fj-desktop.service"
+  install -Dm644 sensor/userscript.js \
+    "${pkgdir}/usr/share/fj-desktop/userscript.js"
+  install -Dm644 packaging/linux-deb/SYSTEMD-RESOLVED.md \
+    "${pkgdir}/usr/share/doc/${pkgname}/SYSTEMD-RESOLVED.md"
+
+  # Buat user sistem dan direktori data secara otomatis melalui systemd-sysusers & tmpfiles.
+  install -Dm644 /dev/stdin "${pkgdir}/usr/lib/sysusers.d/fj-desktop.conf" <<'EOF'
+u fj-desktop - "FJ-Desktop DNS Sinkhole Daemon" /var/lib/fj-desktop
+EOF
+
+  install -Dm644 /dev/stdin "${pkgdir}/usr/lib/tmpfiles.d/fj-desktop.conf" <<'EOF'
+d /var/lib/fj-desktop 0750 fj-desktop fj-desktop -
+f /var/lib/fj-desktop/blacklist.json 0640 fj-desktop fj-desktop - []
+EOF
+}

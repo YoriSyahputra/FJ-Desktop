@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.fjdesktop.daemon</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/fj-desktop</string>
+    <string>-dns-addr</string>
+    <string>127.0.0.1:53</string>
+    <string>-api-addr</string>
+    <string>127.0.0.1:8787</string>
+    <string>-data</string>
+    <string>/Library/Application Support/FJ-Desktop/blacklist.json</string>
+  </array>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>KeepAlive</key>
+  <true/>
+
+  <key>StandardOutPath</key>
+  <string>/var/log/fj-desktop.log</string>
+
+  <key>StandardErrorPath</key>
+  <string>/var/log/fj-desktop.err.log</string>
+</dict>
+</plist>
