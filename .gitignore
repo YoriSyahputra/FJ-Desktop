@@ -1,0 +1,43 @@
+# Go binaries & build artifacts
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+fj-desktop
+fj-desktop-*
+bin/
+dist/
+build/
+
+# Test & coverage
+*.test
+*.out
+coverage.*
+
+# Go workspace
+go.work
+go.work.sum
+
+# Packaging build artifacts
+*.deb
+*.pkg.tar.zst
+*.pkg.tar.xz
+packaging/linux-arch/pkg/
+packaging/linux-arch/src/
+
+# OS & temporary files
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+*.swp
+*.swo
+*~
+*.tmp
+*.bak
+*.log
