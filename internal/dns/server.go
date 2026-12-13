@@ -13,18 +13,35 @@ import (
 	mdns "github.com/miekg/dns"
 )
 
-const DefaultAddr = "127.0.0.1:5353"
+const (
+	DefaultAddr     = "127.0.0.1:5353"
+	canaryDoHDomain = "use-application-dns.net"
+	shortInspectTTL = 5
+)
 
 var defaultUpstreams = []string{
 	"1.1.1.1:53",
 	"8.8.8.8:53",
 }
 
-// Server menjalankan Local DNS Sinkhole (UDP & TCP) yang memblokir domain
-// di Store dan meneruskan domain aman ke upstream DNS resolver.
+// BlockChecker memeriksa apakah suatu domain terdaftar di blocklist eksternal/komunitas.
+type BlockChecker interface {
+	IsBlocked(domain string) bool
+}
+
+// DomainInspector menangani pemindaian HTTP asinkron untuk domain baru yang belum dikenal.
+type DomainInspector interface {
+	Enqueue(domain string) bool
+	IsSafe(domain string) bool
+}
+
+// Server menjalankan Local DNS Sinkhole (UDP & TCP) dengan Canary Anti-DoH,
+// pengecekan Store & Community Blocklist, serta pemicu Inspector asinkron.
 type Server struct {
 	addr      string
 	store     *store.Store
+	blocklist BlockChecker
+	inspector DomainInspector
 	upstreams []string
 
 	udpServer *mdns.Server
@@ -91,6 +108,16 @@ func NewServer(addr string, s *store.Store, upstreams ...string) (*Server, error
 	return srv, nil
 }
 
+// SetBlocklist memasang sumber blocklist komunitas pada DNS server.
+func (s *Server) SetBlocklist(bl BlockChecker) {
+	s.blocklist = bl
+}
+
+// SetInspector memasang worker inspector asinkron pada DNS server.
+func (s *Server) SetInspector(insp DomainInspector) {
+	s.inspector = insp
+}
+
 // Ready mengembalikan channel yang tertutup saat listener UDP dan TCP siap menerima query.
 func (s *Server) Ready() <-chan struct{} {
 	return s.readyCh
@@ -126,8 +153,10 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	return errors.Join(errUDP, errTCP)
 }
 
-// ServeDNS memproses setiap query DNS: sinkhole jika domain terblokir,
-// atau teruskan ke upstream jika aman.
+// ServeDNS memproses query DNS dalam 3 tahap:
+// 1. Canary Anti-DoH Firefox (use-application-dns.net -> NXDOMAIN)
+// 2. Whitelist -> Store Blacklist -> Community Blocklist
+// 3. Forward ke upstream + batasi TTL 5 detik & trigger Inspector untuk domain baru.
 func (s *Server) ServeDNS(w mdns.ResponseWriter, r *mdns.Msg) {
 	if len(r.Question) == 0 {
 		msg := new(mdns.Msg)
@@ -137,16 +166,27 @@ func (s *Server) ServeDNS(w mdns.ResponseWriter, r *mdns.Msg) {
 	}
 
 	q := r.Question[0]
-	if s.store.IsBlocked(q.Name) {
-		qtypeStr := mdns.TypeToString[q.Qtype]
-		if qtypeStr == "" {
-			qtypeStr = "OTHER"
-		}
-		log.Printf("[BLOCKED] %s (%s)", store.NormalizeDomain(q.Name), qtypeStr)
+	norm := store.NormalizeDomain(q.Name)
 
-		msg := buildSinkholeReply(r, q)
+	// Balas NXDOMAIN pada canary domain Firefox agar browser menonaktifkan DoH dan patuh ke DNS lokal.
+	if norm == canaryDoHDomain || strings.HasSuffix(norm, "."+canaryDoHDomain) {
+		msg := new(mdns.Msg)
+		msg.SetRcode(r, mdns.RcodeNameError)
+		msg.Authoritative = true
 		_ = w.WriteMsg(msg)
 		return
+	}
+
+	whitelisted := s.store.IsWhitelisted(norm)
+	if !whitelisted {
+		if s.store.IsBlocked(norm) {
+			s.handleBlocked(w, r, q, norm, "dns", "local blacklist")
+			return
+		}
+		if s.blocklist != nil && s.blocklist.IsBlocked(norm) {
+			s.handleBlocked(w, r, q, norm, "blocklist", "community blocklist")
+			return
+		}
 	}
 
 	useTCP := false
@@ -162,8 +202,28 @@ func (s *Server) ServeDNS(w mdns.ResponseWriter, r *mdns.Msg) {
 		return
 	}
 
+	// Untuk domain baru yang belum terverifikasi aman, batasi TTL ke 5 detik sambil dipindai Inspector.
+	if !whitelisted && s.inspector != nil && !s.inspector.IsSafe(norm) {
+		capResponseTTL(resp, shortInspectTTL)
+		if resp.Rcode == mdns.RcodeSuccess {
+			s.inspector.Enqueue(norm)
+		}
+	}
+
 	resp.Id = r.Id
 	_ = w.WriteMsg(resp)
+}
+
+func (s *Server) handleBlocked(w mdns.ResponseWriter, r *mdns.Msg, q mdns.Question, norm, source, reason string) {
+	qtypeStr := mdns.TypeToString[q.Qtype]
+	if qtypeStr == "" {
+		qtypeStr = "OTHER"
+	}
+	log.Printf("[BLOCKED] %s (%s) [%s]", norm, qtypeStr, source)
+	s.store.RecordBlock(norm, source, reason)
+
+	msg := buildSinkholeReply(r, q)
+	_ = w.WriteMsg(msg)
 }
 
 // buildSinkholeReply menyusun balasan 0.0.0.0 untuk A, :: untuk AAAA, dan NXDOMAIN untuk tipe lain.
@@ -198,6 +258,19 @@ func buildSinkholeReply(r *mdns.Msg, q mdns.Question) *mdns.Msg {
 	}
 
 	return msg
+}
+
+func capResponseTTL(msg *mdns.Msg, maxTTL uint32) {
+	for _, rr := range msg.Answer {
+		if hdr := rr.Header(); hdr != nil && hdr.Ttl > maxTTL {
+			hdr.Ttl = maxTTL
+		}
+	}
+	for _, rr := range msg.Extra {
+		if hdr := rr.Header(); hdr != nil && hdr.Rrtype != mdns.TypeOPT && hdr.Ttl > maxTTL {
+			hdr.Ttl = maxTTL
+		}
+	}
 }
 
 // forwardQuery meneruskan query ke daftar upstream secara berurutan (fallback jika upstream pertama gagal).

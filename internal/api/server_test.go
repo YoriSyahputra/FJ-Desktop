@@ -1,16 +1,24 @@
 package api
 
 import (
+	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/YoriSyahputra/FJ-Desktop/internal/store"
 )
+
+type stubCountProvider int
+
+func (s stubCountProvider) Count() int { return int(s) }
 
 func newTestAPIServer(t *testing.T) (*Server, *store.Store) {
 	t.Helper()
@@ -22,6 +30,7 @@ func newTestAPIServer(t *testing.T) (*Server, *store.Store) {
 	if err != nil {
 		t.Fatalf("gagal membuat api server: %v", err)
 	}
+	srv.SetBlocklist(stubCountProvider(500))
 	return srv, st
 }
 
@@ -108,6 +117,96 @@ func TestBlockListAndDeleteFlow(t *testing.T) {
 	}
 	if st.IsBlocked("contohslot.site") {
 		t.Fatal("domain seharusnya sudah terhapus dari store")
+	}
+}
+
+func TestWhitelistStatsLogsAndSSEEndpoints(t *testing.T) {
+	srv, st := newTestAPIServer(t)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. Buka koneksi SSE /api/events.
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	reqSSE, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/events", nil)
+	if err != nil {
+		t.Fatalf("gagal membuat request SSE: %v", err)
+	}
+	respSSE, err := http.DefaultClient.Do(reqSSE)
+	if err != nil {
+		t.Fatalf("gagal membuka stream SSE: %v", err)
+	}
+	defer respSSE.Body.Close()
+
+	// 2. Picu blokir via POST /api/block dan baca event dari stream SSE.
+	respBlock, err := http.Post(ts.URL+"/api/block", "application/json", strings.NewReader(`{"domain":"zeus88.site","reason":"test sse"}`))
+	if err != nil {
+		t.Fatalf("POST /api/block gagal: %v", err)
+	}
+	_ = respBlock.Body.Close()
+
+	scanner := bufio.NewScanner(respSSE.Body)
+	var sseEvent store.BlockEvent
+	for scanner.Scan() {
+		line := scanner.Text()
+		if strings.HasPrefix(line, "data: ") {
+			rawJSON := strings.TrimPrefix(line, "data: ")
+			if err := json.Unmarshal([]byte(rawJSON), &sseEvent); err != nil {
+				t.Fatalf("gagal decode payload SSE: %v", err)
+			}
+			break
+		}
+	}
+	if sseEvent.Domain != "zeus88.site" {
+		t.Fatalf("SSE event domain = %q, ingin zeus88.site", sseEvent.Domain)
+	}
+
+	// 3. Cek GET /api/stats dan GET /api/logs.
+	respStats, err := http.Get(ts.URL + "/api/stats")
+	if err != nil {
+		t.Fatalf("GET /api/stats gagal: %v", err)
+	}
+	defer respStats.Body.Close()
+	var stats Stats
+	if err := json.NewDecoder(respStats.Body).Decode(&stats); err != nil {
+		t.Fatalf("decode stats gagal: %v", err)
+	}
+	if stats.LocalBlacklistCount != 1 || stats.CommunityBlockCount != 500 || stats.TotalBlockedDomains != 501 || stats.SessionBlockedCount != 1 {
+		t.Fatalf("stats tidak sesuai: %+v", stats)
+	}
+
+	respLogs, err := http.Get(ts.URL + "/api/logs")
+	if err != nil {
+		t.Fatalf("GET /api/logs gagal: %v", err)
+	}
+	defer respLogs.Body.Close()
+	var logs []store.BlockEvent
+	if err := json.NewDecoder(respLogs.Body).Decode(&logs); err != nil {
+		t.Fatalf("decode logs gagal: %v", err)
+	}
+	if len(logs) != 1 || logs[0].Domain != "zeus88.site" {
+		t.Fatalf("logs tidak sesuai: %+v", logs)
+	}
+
+	// 4. Uji POST, GET, dan DELETE /api/whitelist.
+	respWL, err := http.Post(ts.URL+"/api/whitelist", "application/json", strings.NewReader(`{"domain":"portal-kampus.ac.id"}`))
+	if err != nil || respWL.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/whitelist gagal: err=%v", err)
+	}
+	_ = respWL.Body.Close()
+	if !st.IsWhitelisted("portal-kampus.ac.id") {
+		t.Fatal("portal-kampus.ac.id seharusnya masuk whitelist")
+	}
+
+	reqDelWL, _ := http.NewRequest(http.MethodDelete, ts.URL+"/api/whitelist?domain=portal-kampus.ac.id", nil)
+	respDelWL, err := http.DefaultClient.Do(reqDelWL)
+	if err != nil || respDelWL.StatusCode != http.StatusOK {
+		t.Fatalf("DELETE /api/whitelist gagal: err=%v", err)
+	}
+	_ = respDelWL.Body.Close()
+	if st.IsWhitelisted("portal-kampus.ac.id") {
+		t.Fatal("portal-kampus.ac.id seharusnya sudah dihapus dari whitelist")
 	}
 }
 

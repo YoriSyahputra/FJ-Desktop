@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 )
 
 func newTestStore(t *testing.T) (*Store, string) {
@@ -82,8 +83,8 @@ func TestSubdomainMatching(t *testing.T) {
 	}
 }
 
-func TestWhitelistOverride(t *testing.T) {
-	s, _ := newTestStore(t)
+func TestWhitelistOverrideAndPersistence(t *testing.T) {
+	s, path := newTestStore(t)
 
 	// Default whitelist harus menang meskipun ditambahkan ke blacklist.
 	if err := s.AddDomain("google.com"); err != nil {
@@ -95,14 +96,67 @@ func TestWhitelistOverride(t *testing.T) {
 	if s.IsBlocked("mail.google.com.") {
 		t.Fatal("subdomain dari default whitelist tidak boleh diblokir")
 	}
+	if err := s.RemoveWhitelist("google.com"); err == nil {
+		t.Fatal("menghapus domain default whitelist seharusnya mengembalikan error")
+	}
 
-	// Custom whitelist juga harus menang atas blacklist.
+	// Custom whitelist harus menang atas blacklist dan tersimpan ke whitelist.json.
 	if err := s.AddDomain("kampus.ac.id"); err != nil {
 		t.Fatalf("AddDomain gagal: %v", err)
 	}
-	s.AddWhitelist("kampus.ac.id")
+	if err := s.AddWhitelist("kampus.ac.id"); err != nil {
+		t.Fatalf("AddWhitelist gagal: %v", err)
+	}
 	if s.IsBlocked("kampus.ac.id") || s.IsBlocked("portal.kampus.ac.id") {
 		t.Fatal("domain yang di-whitelist harus selalu menang atas blacklist")
+	}
+
+	reloaded, err := New(path)
+	if err != nil {
+		t.Fatalf("gagal reload store: %v", err)
+	}
+	if !reloaded.IsWhitelisted("portal.kampus.ac.id") {
+		t.Fatal("custom whitelist seharusnya persisten setelah reload")
+	}
+
+	if err := reloaded.RemoveWhitelist("kampus.ac.id"); err != nil {
+		t.Fatalf("RemoveWhitelist gagal: %v", err)
+	}
+	if reloaded.IsWhitelisted("kampus.ac.id") {
+		t.Fatal("kampus.ac.id seharusnya sudah terhapus dari custom whitelist")
+	}
+}
+
+func TestRingBufferLogsAndSSEEvents(t *testing.T) {
+	s, _ := newTestStore(t)
+
+	ch, unsub := s.SubscribeEvents()
+	defer unsub()
+
+	s.RecordBlock("koislot.homes", "inspector", "skor=5")
+	select {
+	case ev := <-ch:
+		if ev.Domain != "koislot.homes" || ev.Source != "inspector" {
+			t.Fatalf("event tidak sesuai: %+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timeout menunggu event SSE dari SubscribeEvents")
+	}
+
+	// Uji ring buffer maksimal 100 entri.
+	for i := 0; i < 120; i++ {
+		s.RecordBlock(fmt.Sprintf("judol-%d.site", i), "dns", "test")
+	}
+
+	logs := s.ListLogs()
+	if len(logs) != maxLogEntries {
+		t.Fatalf("panjang ring buffer = %d, ingin %d", len(logs), maxLogEntries)
+	}
+	if logs[len(logs)-1].Domain != "judol-119.site" {
+		t.Fatalf("entri terakhir = %q, ingin judol-119.site", logs[len(logs)-1].Domain)
+	}
+	if s.SessionBlocks() != 121 {
+		t.Fatalf("SessionBlocks = %d, ingin 121", s.SessionBlocks())
 	}
 }
 
@@ -115,11 +169,10 @@ func TestConcurrentAccess(t *testing.T) {
 		go func(id int) {
 			defer wg.Done()
 			domain := fmt.Sprintf("slot%d.example", id)
-			if err := s.AddDomain(domain); err != nil {
-				t.Errorf("AddDomain(%s) gagal: %v", domain, err)
-			}
+			_, _ = s.BlockDomain(domain, "inspector", "concurrent")
 			_ = s.IsBlocked("sub." + domain)
 			_ = s.ListBlocked()
+			_ = s.ListLogs()
 			if id%2 == 0 {
 				if err := s.RemoveDomain(domain); err != nil {
 					t.Errorf("RemoveDomain(%s) gagal: %v", domain, err)

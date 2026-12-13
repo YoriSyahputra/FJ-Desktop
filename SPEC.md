@@ -1,80 +1,70 @@
-# SPEC.md — FJ-Desktop (Multi-OS DNS Sinkhole + Browser Sensor)
+# SPEC.md — FJ-Desktop v0.2.0 (Zero-Extension DNS Blocker + Native GUI)
 
 ## Tujuan
 
-Aplikasi daemon ringan berbasis Go untuk Linux (.deb / Arch), Windows (.exe), dan macOS yang memblokir situs judi online (judol) secara permanen di semua browser menggunakan kombinasi Local DNS Sinkhole dan laporan heuristik real-time dari browser.
+Aplikasi anti-judi online (judol) multi-OS (Linux, Windows, macOS) yang ramah orang awam: bekerja di seluruh browser tanpa ekstensi (tanpa Tampermonkey), tanpa Chromium/Electron, dengan aplikasi desktop GUI native untuk pemantauan real-time, notifikasi OS, dan manajemen blacklist/whitelist.
 
 ## Coding Rules for AI
 
-- Jangan generate seluruh proyek sekaligus. Kerjakan HANYA fase yang sedang diminta.
+- Kerjakan HANYA fase yang diminta pada prompt saat ini.
 - Sebelum menulis kode, jelaskan singkat alur data antar-file yang akan dibuat atau diubah.
-- Gunakan standard library Go sebisa mungkin; untuk DNS gunakan `github.com/miekg/dns`.
-- Pisahkan core logic (cross-platform Go) dari konfigurasi/script spesifik OS.
-- Beri komentar singkat berbahasa Indonesia hanya pada logika penting (bukan di setiap baris).
-- Jangan menyentuh atau menimpa `assets/logo.svg` dan `README.md` kecuali diminta.
+- Jangan gunakan Electron, WebView, atau browser headless berbasis Chromium. Gunakan Fyne v2 (`fyne.io/fyne/v2`) untuk GUI native.
+- Beri komentar singkat berbahasa Indonesia hanya pada bagian logika penting.
+- Setiap akhir fase, jalankan `go test -race ./...`, lalu commit dan push ke GitHub sesuai instruksi prompt.
 
-## Struktur Folder
+## Struktur Folder (v0.2.0)
 
 FJ-Desktop/
 ├── SPEC.md
 ├── README.md
 ├── assets/
-│ └── logo.svg # Logo vektor tangan & rambu larangan judol
+│ ├── logo.svg
+│ └── icon.png # Ikon PNG (dibuat dari logo.svg) untuk Fyne Window & System Tray
 ├── go.mod
-├── main.go # Entry point: jalankan DNS Server & HTTP API paralel + graceful shutdown
+├── main.go # Entry point daemon `fj-desktop`
+├── cmd/
+│ └── fj-gui/
+│ └── main.go # Entry point aplikasi GUI native `fj-gui` (Fyne v2)
 ├── internal/
-│ ├── store/
-│ │ ├── store.go # Thread-safe blacklist & whitelist (sync ke data/blacklist.json)
-│ │ └── store_test.go # Unit test untuk store & matching subdomain
-│ ├── api/
-│ │ └── server.go # Local HTTP API (127.0.0.1:8787) untuk terima laporan sensor
-│ └── dns/
-│ └── server.go # Local DNS Sinkhole (UDP/TCP) + upstream forwarder (1.1.1.1:53)
-├── sensor/
-│ └── userscript.js # Browser sensor Tampermonkey (heuristik + lapor ke API via GM_xmlhttpRequest)
-├── packaging/
-│ ├── linux-deb/ # systemd unit + struktur build .deb
-│ ├── linux-arch/ # PKGBUILD untuk Arch Linux
-│ ├── windows/ # PowerShell setup DNS & Windows Service
-│ └── macos/ # launchd .plist + script networksetup
-├── .github/
-│ └── workflows/
-│ └── release.yml # Cross-compile otomatis Linux/Windows/macOS
-└── data/
-└── blacklist.json # Database domain permanen
+│ ├── store/ # Blacklist, whitelist, stats, dan event broadcaster (SSE)
+│ ├── blocklist/ # Auto-sync blocklist judol publik (HaGeZi Gambling) + cache lokal
+│ ├── inspector/ # Headless HTTP HTML/Meta/Alt/Script-bundle scanner + keywords.go
+│ ├── api/ # Local HTTP API + `GET /api/events` (SSE) + `GET /api/stats` + whitelist API
+│ └── dns/ # DNS Sinkhole + Canary Anti-DoH + trigger async inspector
+├── sensor/ # (Opsional / Legacy) userscript.js untuk power user
+├── packaging/ # Installer .deb, Arch PKGBUILD, Windows, macOS (menyertakan fj-desktop + fj-gui)
+└── .github/workflows/
+└── release.yml # Native matrix build (ubuntu-latest, windows-latest, macos-latest)
 
-## Spesifikasi Teknis Modul
+## Arsitektur Teknis Tambahan v0.2.0
 
-1. **Store (`internal/store`)**:
-   - Simpan `blacklist` & `whitelist` dalam `map[string]bool` di memori, dilindungi `sync.RWMutex`.
-   - Normalisasi domain: lowercase, hapus prefix `www.`, hapus trailing dot (`.`) dari query DNS.
-   - `IsBlocked(domain)` harus mengembalikan `true` jika domain persis cocok ATAU merupakan subdomain dari domain di blacklist (misal `rtp.koislot.homes` terblokir jika `koislot.homes` ada di blacklist).
-   - Whitelist selalu menang atas blacklist.
-   - Setiap `AddDomain` / `RemoveDomain` otomatis menulis ulang `data/blacklist.json` secara atomic (tulis ke file temp lalu rename).
+1. **Blocklist Komunitas (`internal/blocklist`)**:
+   - Unduh daftar domain judol publik (format hosts/domains, misal HaGeZi Gambling list) ke cache lokal (`community_blacklist.txt`) dan refresh berkala tiap 24 jam di background.
+   - Jika offline, tetap pakai cache lokal tanpa mengganggu startup daemon.
 
-2. **Local HTTP API (`internal/api`)**:
-   - Bind khusus ke `127.0.0.1:8787` (tidak boleh exposed ke `0.0.0.0`).
-   - Endpoints:
-     - `GET /api/health` -> `{"status":"ok"}`
-     - `GET /api/blacklist` -> kembalikan array JSON domain terblokir.
-     - `POST /api/block` -> body `{"domain":"contoh.site","reason":"domain:bet88, togel"}` -> tambah ke store.
-     - `DELETE /api/blacklist?domain=contoh.site` -> hapus domain dari store.
+2. **Zero-Extension Inspector (`internal/inspector`)**:
+   - Menyimpan daftar lengkap `DomainKeywords`, `AssetKeywords`, `CoreKeywords`, dan `PageKeywords` di `keywords.go`.
+   - Saat DNS menerima domain baru (tidak di whitelist, tidak di blacklist, belum di-cache aman dalam 24 jam), DNS membalas dengan TTL pendek (5 detik) dan mengirim domain ke worker pool async `inspector` (maksimal 4 worker paralel).
+   - Worker melakukan HTTP GET (timeout 3 detik, max body 256 KB, custom User-Agent browser normal), mengekstrak `<title>`, `<meta>`, `img/amp-img alt`, `<script src>`, dan teks HTML.
+   - Skoring: `DomainKeywords` (+2), `AssetKeywords` (+2), `CoreKeywords` (+1), `PageKeywords` (+1). Jika skor >= 3 -> otomatis `store.AddDomain()` + kirim event blokir ke GUI.
 
-3. **DNS Sinkhole (`internal/dns`)**:
-   - Listen UDP & TCP dengan flag `-dns-addr` (default `127.0.0.1:5353` saat dev agar tidak butuh root, bisa diubah ke `127.0.0.1:53` saat production).
-   - Cek `store.IsBlocked(qname)`:
-     - Jika diblokir: balas `0.0.0.0` untuk record `A`, `::` untuk record `AAAA`, atau `NXDOMAIN` untuk tipe lain.
-     - Jika aman: teruskan ke upstream (`1.1.1.1:53` dan fallback `8.8.8.8:53`).
+3. **Canary Anti-DoH & Event Stream (`internal/dns` & `internal/api`)**:
+   - Query `use-application-dns.net` selalu dibalas `NXDOMAIN` agar Firefox otomatis memakai DNS sistem.
+   - `GET /api/events` (Server-Sent Events / SSE) mengirim JSON event real-time `{"time":"...","domain":"...","source":"dns|inspector|blocklist","reason":"..."}` ke `fj-gui`.
+   - Tambahan endpoint: `GET /api/stats`, `GET /api/whitelist`, `POST /api/whitelist`, `DELETE /api/whitelist?domain=...`.
 
-4. **Browser Sensor (`sensor/userscript.js`)**:
-   - Berbasis logika v2.1 (domain score + coreKeywords + pageKeywords + `<meta description>` + `img/amp-img alt` + MutationObserver + lock overlay).
-   - Gunakan `@grant GM_xmlhttpRequest` dan `@connect 127.0.0.1` untuk mengirim `POST http://127.0.0.1:8787/api/block` saat skor >= 3, agar aman dari blokir Mixed Content (HTTPS -> HTTP) dan CORS.
+4. **Native GUI (`cmd/fj-gui`)**:
+   - Dibangun dengan `fyne.io/fyne/v2` + `desktop.App` (System Tray).
+   - Terhubung ke daemon lokal `http://127.0.0.1:8787` (HTTP + SSE).
+   - 4 Tab utama:
+     a. **Dashboard:** Status daemon (Online/Offline), total domain diblokir, total blokir sesi ini, dan tombol quick-block domain manual.
+     b. **Live Monitor:** Log real-time domain yang diblokir lengkap dengan jam dan alasan deteksi.
+     c. **Blacklist:** Pencarian, tambah manual, dan hapus domain dari blacklist.
+     d. **Whitelist:** Pencarian, tambah, dan hapus domain pengecualian.
+   - Menampilkan notifikasi OS native (`app.SendNotification`) tiap kali event blokir baru masuk dari SSE.
 
-## Tahapan Pengerjaan (Phases)
+## Tahapan Pengerjaan v0.2.0
 
-- **Fase 0:** Setup repo GitHub (`gh repo create`), inisialisasi `go.mod`, dan buat kerangka folder kosong.
-- **Fase 1:** Implementasi `internal/store/store.go` + `store_test.go`.
-- **Fase 2:** Implementasi `internal/api/server.go` + tes `curl`.
-- **Fase 3:** Implementasi `internal/dns/server.go` + `main.go` + tes `dig`.
-- **Fase 4:** Buat `sensor/userscript.js` yang terhubung ke Local API.
-- **Fase 5:** Buat packaging multi-OS (`linux-deb`, `linux-arch`, `windows`, `macos`) + `.github/workflows/release.yml`.
+- **Fase 6:** Implementasi `internal/inspector` (dengan keyword lengkap), `internal/blocklist`, update `internal/store`, `internal/dns`, dan `internal/api` (SSE + stats + whitelist) + unit test + commit & push.
+- **Fase 7:** Konversi `assets/logo.svg` ke `assets/icon.png` dan implementasi aplikasi GUI native `cmd/fj-gui` (Fyne v2 + System Tray + Notifikasi) + commit & push.
+- **Fase 8:** Update seluruh packaging multi-OS (`.deb`, Arch, Windows, macOS) agar menyertakan `fj-gui` + launcher `.desktop`, update `.github/workflows/release.yml` ke native build matrix, update `README.md`, commit, push, dan rilis tag `v0.2.0`.
