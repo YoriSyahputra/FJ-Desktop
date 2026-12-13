@@ -26,6 +26,24 @@ flush_dns_cache() {
   killall -HUP mDNSResponder 2>/dev/null || true
 }
 
+manage_gui_agent() {
+  local action="$1"
+  local target_user="${SUDO_USER:-$(stat -f '%Su' /dev/console 2>/dev/null || echo '')}"
+  [[ -z "${target_user}" || "${target_user}" == "root" ]] && return 0
+
+  local uid
+  uid="$(id -u "${target_user}" 2>/dev/null || echo '')"
+  local agent_plist
+  agent_plist="$(eval echo "~${target_user}")/Library/LaunchAgents/com.fjdesktop.gui.plist"
+  [[ -z "${uid}" || ! -f "${agent_plist}" ]] && return 0
+
+  if [[ "${action}" == "enable" ]]; then
+    launchctl bootstrap "gui/${uid}" "${agent_plist}" 2>/dev/null || true
+  else
+    launchctl bootout "gui/${uid}" "${agent_plist}" 2>/dev/null || true
+  fi
+}
+
 cmd="${1:-}"
 case "${cmd}" in
   enable)
@@ -46,7 +64,8 @@ case "${cmd}" in
     done < <(list_active_services)
 
     flush_dns_cache
-    echo "FJ-Desktop DNS aktif di macOS."
+    manage_gui_agent enable
+    echo "FJ-Desktop DNS & GUI monitor aktif di macOS."
     ;;
 
   disable)
@@ -57,6 +76,7 @@ case "${cmd}" in
       echo "DNS '${svc}' dikembalikan ke DHCP (Empty)"
     done < <(list_active_services)
 
+    manage_gui_agent disable
     if [[ -f "${PLIST_PATH}" ]]; then
       launchctl unload -w "${PLIST_PATH}" 2>/dev/null || true
     fi

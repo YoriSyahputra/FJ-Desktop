@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Mengembalikan konfigurasi DNS ke DHCP dan menghapus task FJ-Desktop.
+    Mengembalikan konfigurasi DNS ke DHCP, menghapus task FJ-Desktop, serta menutup fj-gui dan shortcut-nya.
 #>
 [CmdletBinding()]
 param()
@@ -31,5 +31,17 @@ if ($existingTask) {
     Write-Host "Scheduled Task '$taskName' telah dihapus."
 }
 
+Get-Process -Name "fj-gui" -ErrorAction SilentlyContinue | Stop-Process -Force
 Get-Process -Name "fj-desktop" -ErrorAction SilentlyContinue | Stop-Process -Force
-Write-Host "Pengaturan DNS Windows telah dipulihkan ke normal."
+
+$shortcutPaths = @(
+    "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\FJ-Desktop.lnk",
+    "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp\FJ-Desktop.lnk"
+)
+foreach ($lnkPath in $shortcutPaths) {
+    if (Test-Path $lnkPath) {
+        Remove-Item -Path $lnkPath -Force
+    }
+}
+
+Write-Host "Pengaturan DNS Windows, layanan daemon, dan shortcut GUI telah dipulihkan."

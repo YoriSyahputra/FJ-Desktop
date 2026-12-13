@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=FJ-Desktop
+GenericName=Anti-Judol DNS Blocker
+Comment=Dashboard pemantauan dan manajemen blokir situs judi online
+Exec=/usr/bin/fj-gui
+Icon=fj-desktop
+Terminal=false
+Categories=Network;Security;Utility;
+StartupNotify=true

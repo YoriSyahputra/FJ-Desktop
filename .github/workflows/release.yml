@@ -9,8 +9,19 @@ permissions:
   contents: write
 
 jobs:
-  build-and-release:
-    runs-on: ubuntu-latest
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux
+          - os: windows-latest
+            platform: windows
+          - os: macos-latest
+            platform: macos
+
+    runs-on: ${{ matrix.os }}
 
     steps:
       - name: Checkout repository
@@ -22,24 +33,82 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - name: Install Linux Fyne dependencies
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgl1-mesa-dev xorg-dev
+
       - name: Run unit tests
+        if: matrix.platform == 'linux'
         run: go test -race ./...
 
-      - name: Cross-compile binaries
-        run: |
-          mkdir -p dist
-          CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/fj-desktop-linux-amd64 .
-          CGO_ENABLED=0 GOOS=linux   GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/fj-desktop-linux-arm64 .
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/fj-desktop-windows-amd64.exe .
-          CGO_ENABLED=0 GOOS=darwin  GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/fj-desktop-darwin-amd64 .
-          CGO_ENABLED=0 GOOS=darwin  GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/fj-desktop-darwin-arm64 .
-
-      - name: Build Debian (.deb) packages
+      - name: Build Linux binaries & .deb package
+        if: matrix.platform == 'linux'
+        shell: bash
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
+          mkdir -p dist
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/fj-desktop-linux-amd64 .
+          CGO_ENABLED=1 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/fj-gui-linux-amd64 ./cmd/fj-gui
           chmod +x packaging/linux-deb/build-deb.sh
-          BIN_PATH=dist/fj-desktop-linux-amd64 OUT_DIR=dist ./packaging/linux-deb/build-deb.sh "${VERSION}" amd64
-          BIN_PATH=dist/fj-desktop-linux-arm64 OUT_DIR=dist ./packaging/linux-deb/build-deb.sh "${VERSION}" arm64
+          BIN_PATH=dist/fj-desktop-linux-amd64 GUI_BIN_PATH=dist/fj-gui-linux-amd64 OUT_DIR=dist \
+            ./packaging/linux-deb/build-deb.sh "${VERSION}" amd64
+
+      - name: Build Windows binaries & zip bundle
+        if: matrix.platform == 'windows'
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          mkdir -p dist stage-win
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/fj-desktop-windows-amd64.exe .
+          CGO_ENABLED=1 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w -H=windowsgui" -o dist/fj-gui-windows-amd64.exe ./cmd/fj-gui
+          cp dist/fj-desktop-windows-amd64.exe stage-win/fj-desktop.exe
+          cp dist/fj-gui-windows-amd64.exe stage-win/fj-gui.exe
+          cp packaging/windows/install-dns.ps1 stage-win/
+          cp packaging/windows/uninstall-dns.ps1 stage-win/
+          powershell -Command "Compress-Archive -Path stage-win/* -DestinationPath dist/fj-desktop_${VERSION}_windows_amd64.zip -Force"
+
+      - name: Build macOS binaries & app bundles
+        if: matrix.platform == 'macos'
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          mkdir -p dist
+          chmod +x packaging/macos/build-app.sh packaging/macos/dns-setup.sh packaging/macos/install-macos.sh
+
+          for arch in arm64 amd64; do
+            CGO_ENABLED=0 GOOS=darwin GOARCH="${arch}" go build -trimpath -ldflags="-s -w" -o "dist/fj-desktop-darwin-${arch}" .
+            CGO_ENABLED=1 GOOS=darwin GOARCH="${arch}" go build -trimpath -ldflags="-s -w" -o "dist/fj-gui-darwin-${arch}" ./cmd/fj-gui
+
+            stage_dir="stage-mac-${arch}"
+            mkdir -p "${stage_dir}"
+            cp "dist/fj-desktop-darwin-${arch}" "${stage_dir}/fj-desktop"
+            ./packaging/macos/build-app.sh "dist/fj-gui-darwin-${arch}" "${stage_dir}/FJ-Desktop.app"
+            cp packaging/macos/com.fjdesktop.daemon.plist "${stage_dir}/"
+            cp packaging/macos/com.fjdesktop.gui.plist "${stage_dir}/"
+            cp packaging/macos/dns-setup.sh "${stage_dir}/"
+            cp packaging/macos/install-macos.sh "${stage_dir}/"
+            tar -C "${stage_dir}" -czf "dist/fj-desktop_${VERSION}_macos_${arch}.tar.gz" .
+            rm -rf "${stage_dir}"
+          done
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.platform }}
+          path: dist/*
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
 
       - name: Generate SHA256 checksums
         run: |

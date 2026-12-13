@@ -1,103 +1,148 @@
 <div align="center">
   <img src="assets/logo.svg" alt="FJ-Desktop Logo" width="180" />
-  <h1>FJ-Desktop (Fuck Judol)</h1>
-  <p><strong>Blokir situs judi online (judol) secara permanen di semua browser sekaligus.</strong></p>
+  <h1>FJ-Desktop (Fuck Judol) v0.2.0</h1>
+  <p><strong>Blokir situs judi online (judol) secara permanen di semua browser tanpa ekstensi, dilengkapi aplikasi desktop GUI native.</strong></p>
 
   <p>
-    <img src="[https://img.shields.io/badge/Go-1.22+-00ADD8?style=flat&logo=go&logoColor=white](https://img.shields.io/badge/Go-1.22+-00ADD8?style=flat&logo=go&logoColor=white)" alt="Go" />
-    <img src="[https://img.shields.io/badge/Platform-Linux%20%7C%20Windows%20%7C%20macOS-lightgrey?style=flat](https://img.shields.io/badge/Platform-Linux%20%7C%20Windows%20%7C%20macOS-lightgrey?style=flat)" alt="Platform" />
-    <img src="[https://img.shields.io/badge/License-MIT-green?style=flat](https://img.shields.io/badge/License-MIT-green?style=flat)" alt="License" />
+    <img src="https://img.shields.io/badge/Go-1.26+-00ADD8?style=flat&logo=go&logoColor=white" alt="Go" />
+    <img src="https://img.shields.io/badge/GUI-Fyne%20v2-0284C7?style=flat" alt="Fyne v2" />
+    <img src="https://img.shields.io/badge/Platform-Linux%20%7C%20Windows%20%7C%20macOS-lightgrey?style=flat" alt="Platform" />
+    <img src="https://img.shields.io/badge/License-MIT-green?style=flat" alt="License" />
   </p>
 </div>
 
 ---
 
-## Tentang FJ-Desktop
+## Tentang FJ-Desktop v0.2.0
 
-Situs judi online mengganti domain hampir setiap hari, sehingga daftar blokir statis saja selalu ketinggalan. **FJ-Desktop** menggabungkan dua lapis pertahanan:
+Pada **v0.2.0**, **FJ-Desktop** berevolusi menjadi **Zero-Extension DNS Blocker + Native GUI**: pengguna awam tidak lagi perlu memasang Tampermonkey atau skrip browser apa pun. Cukup pasang satu paket sesuai OS, seluruh browser dan aplikasi di perangkat terlindungi otomatis sekaligus dapat dipantau lewat dashboard desktop `fj-gui` (System Tray + notifikasi OS).
 
-1. **Browser Sensor (Heuristik Real-Time):** Memindai nama domain, teks halaman, `<meta description>`, hingga atribut `alt` pada banner AMP/SPA, lalu melapor lewat `GM_xmlhttpRequest`.
-2. **Local DNS Sinkhole (Go Daemon):** Begitu satu situs judol terdeteksi di satu browser, sensor langsung melaporkannya ke daemon lokal (`127.0.0.1:8787`). Domain tersebut otomatis dikunci permanen di `blacklist.json` dan diputus di level DNS (`0.0.0.0` / `::` / `NXDOMAIN`) untuk **seluruh browser dan aplikasi** di sistem.
-
-## Cara Kerja
+### Arsitektur Pertahanan 3 Lapis + Native GUI
 
 ```text
-[Firefox / Chrome / Brave / Edge]
+[Semua Browser & Aplikasi di OS]
        │
-       ├── 1. Request DNS ──► [Go DNS Sinkhole :53]
-       │                         ├── Aman    ──► Forward ke 1.1.1.1 (fallback 8.8.8.8)
-       │                         └── Judol   ──► Return 0.0.0.0 / :: (Diblokir)
+       ├── 1. Lapis 1 (Blocklist Komunitas & Lokal)
+       │      ├── Daftar blokir lokal (data/blacklist.json) + Whitelist aman
+       │      └── Auto-sync HaGeZi Gambling Blocklist tiap 24 jam (cache offline aman)
        │
-       └── 2. Situs judol baru terdeteksi oleh Sensor
-                                 │
-                                 ▼ POST http://127.0.0.1:8787/api/block
-                       [Go Local API :8787] ──► Simpan ke data/blacklist.json
+       ├── 2. Lapis 2 (DNS Sinkhole + Canary Anti-DoH :53)
+       │      ├── use-application-dns.net ──► NXDOMAIN (Firefox patuh ke DNS lokal)
+       │      ├── Domain terblokir          ──► 0.0.0.0 / :: / NXDOMAIN
+       │      └── Domain baru               ──► Forward ke 1.1.1.1/8.8.8.8 (TTL dipangkas 5s)
+       │                                           │
+       │                                           ▼
+       └── 3. Lapis 3 (Async Headless HTTP Inspector, 4 Worker, tanpa Chromium)
+              ├── Pindai DomainKeywords (+2), AssetKeywords <script>/<link> SPA (+2),
+              │   CoreKeywords (+1), PageKeywords (+1), <meta>, dan img/amp-img alt
+              └── Skor >= 3 ──► Auto-Block Permanen + Pancar SSE (/api/events)
+                                                   │
+                                                   ▼
+                                  [FJ-GUI Native (Fyne v2 + Tray + Notifikasi OS)]
 ```
 
 ## Fitur Utama
 
-- **Auto-Blacklist Permanen:** Domain yang tertangkap sekali langsung mati permanen (termasuk seluruh subdomain-nya) di semua browser.
-- **Anti-SPA & Anti-AMP:** Tetap menangkap situs modern yang memuat teks lambat atau menyembunyikan promo di dalam gambar banner.
-- **Ringan & Aman:** Ditulis dalam Go murni, _thread-safe_, dengan penyimpanan JSON _atomic_ dan API yang hanya bind ke _loopback_ (`127.0.0.1`).
-- **Multi-OS Ready:** Satu _core engine_ dengan paket siap pakai untuk Debian/Ubuntu (`.deb`), Arch Linux (`PKGBUILD`), Windows (PowerShell), dan macOS (`launchd`).
-- **Whitelist Aman:** Mencegah _false positive_ pada situs berita, mesin pencari, dan platform developer.
+- **Zero-Extension (Berlaku untuk Semua Browser):** Bekerja di Chrome, Firefox, Edge, Brave, Safari, hingga aplikasi desktop tanpa ekstensi browser.
+- **Anti-SPA & Anti-AMP:** Inspector HTTP ringan memindai tag `<meta>`, atribut `alt` pada `img`/`amp-img`, dan URL bundle `<script src>` / `<link href>` untuk menangkap situs modern.
+- **Canary Anti-DoH + TTL Guard 5 Detik:** Mencegah Firefox melewati DNS lokal dan membatasi cache DNS domain baru ke 5 detik saat inspeksi latar belakang berlangsung.
+- **Aplikasi GUI Native (`fj-gui`):** Dibangun dengan Fyne v2 (tanpa Chromium/Electron), menyediakan System Tray, notifikasi OS real-time via SSE, tab *Dashboard*, *Live Monitor*, *Blacklist*, dan *Whitelist*.
+- **Tahan Offline & Ringan:** Cache blocklist komunitas lokal membuat daemon tetap berjalan normal saat internet putus atau lambat.
 
-## Struktur Proyek
+---
+
+## Cara Instalasi (Untuk Pengguna Umum)
+
+Unduh rilis terbaru dari halaman [**GitHub Releases**](https://github.com/YoriSyahputra/FJ-Desktop/releases):
+
+### 1. Debian / Ubuntu / Linux Mint (`.deb`)
+Satu paket `.deb` sudah berisi daemon `fj-desktop`, aplikasi GUI `fj-gui`, ikon menu aplikasi, dan autostart tray:
+```bash
+sudo apt install ./fj-desktop_0.2.0_amd64.deb
+```
+Lalu arahkan `systemd-resolved` ke DNS lokal sesuai panduan `/usr/share/doc/fj-desktop/SYSTEMD-RESOLVED.md` dan aktifkan daemon:
+```bash
+sudo systemctl enable --now fj-desktop.service
+```
+Buka **FJ-Desktop** dari menu aplikasi desktop (atau akan muncul otomatis di System Tray saat login berikutnya).
+
+### 2. Arch Linux (`PKGBUILD`)
+```bash
+cd packaging/linux-arch
+makepkg -si
+sudo systemctl enable --now fj-desktop.service
+```
+*(Ikuti panduan `/usr/share/doc/fj-desktop/SYSTEMD-RESOLVED.md` jika memakai `systemd-resolved`.)*
+
+### 3. Windows 10 / 11 (`.zip`)
+1. Ekstrak `fj-desktop_0.2.0_windows_amd64.zip`.
+2. Klik kanan PowerShell -> **Run as Administrator**, masuk ke folder ekstrak, lalu jalankan:
+   ```powershell
+   .\install-dns.ps1
+   ```
+   Script ini otomatis mendaftarkan daemon `fj-desktop.exe` di latar belakang, memasang shortcut `fj-gui.exe` di Start Menu & Startup, dan mengarahkan DNS adapter aktif ke `127.0.0.1`.
+3. Untuk menghapus dan mengembalikan DNS ke normal (DHCP):
+   ```powershell
+   .\uninstall-dns.ps1
+   ```
+
+### 4. macOS Apple Silicon & Intel (`.tar.gz`)
+1. Ekstrak `fj-desktop_0.2.0_macos_arm64.tar.gz` (atau `amd64` untuk Mac Intel).
+2. Jalankan installer satu langkah di Terminal:
+   ```bash
+   sudo ./install-macos.sh
+   ```
+   Daemon akan terpasang sebagai `LaunchDaemon`, aplikasi **FJ-Desktop.app** terpasang di `/Applications`, dan DNS jaringan otomatis diarahkan ke `127.0.0.1`.
+3. Untuk menonaktifkan dan mengembalikan DNS ke DHCP:
+   ```bash
+   sudo ./dns-setup.sh disable
+   ```
+
+---
+
+## Struktur Proyek (v0.2.0)
 
 ```text
 FJ-Desktop/
-├── assets/logo.svg           # Logo vektor FJ-Desktop
+├── assets/
+│   ├── logo.svg              # Logo vektor FJ-Desktop
+│   ├── icon.png              # Ikon 256x256 PNG untuk window & tray GUI
+│   └── embed.go              # //go:embed icon.png
+├── cmd/
+│   └── fj-gui/               # Aplikasi GUI native Fyne v2 + klien HTTP/SSE
 ├── internal/
-│   ├── store/                # Penyimpanan blacklist & whitelist (thread-safe)
-│   ├── api/                  # Local HTTP API untuk komunikasi dengan browser sensor
-│   └── dns/                  # Local DNS Sinkhole (UDP/TCP) & upstream forwarder
-├── sensor/
-│   └── userscript.js         # Userscript Tampermonkey / Violentmonkey
-├── packaging/
-│   ├── linux-deb/            # systemd unit, build-deb.sh, panduan systemd-resolved
-│   ├── linux-arch/           # PKGBUILD & pacman hook
-│   ├── windows/              # Script PowerShell DNS & Scheduled Task
-│   └── macos/                # launchd plist & helper networksetup
+│   ├── store/                # Blacklist, whitelist, ring buffer log, SSE broadcaster
+│   ├── blocklist/            # Auto-sync HaGeZi Gambling list + cache lokal 24 jam
+│   ├── inspector/            # Async HTTP HTML/AMP/SPA inspector + keywords.go
+│   ├── api/                  # Local HTTP API (127.0.0.1:8787) + /api/events (SSE)
+│   └── dns/                  # Local DNS Sinkhole (UDP/TCP) + Anti-DoH + Short-TTL
+├── sensor/                   # (Opsional / Legacy) userscript.js untuk power user
+├── packaging/                # Paket .deb, Arch PKGBUILD, Windows PowerShell, macOS app
 ├── data/blacklist.json       # Database domain terblokir lokal
-├── main.go
-└── SPEC.md
+├── main.go                   # Entry point daemon fj-desktop
+└── SPEC.md                   # Spesifikasi teknis v0.2.0
 ```
 
-## Cara Menjalankan (Development)
+## Cara Menjalankan dari Source (Development)
 
-Pastikan **Go 1.22+** sudah terpasang:
+Pastikan **Go 1.26+** (serta header `libgl1-mesa-dev xorg-dev` di Linux untuk Fyne) sudah terpasang:
 
 ```bash
 git clone https://github.com/YoriSyahputra/FJ-Desktop.git
 cd FJ-Desktop
 go mod tidy
 
-# Jalankan di port non-root untuk testing awal
+# Terminal 1: Jalankan daemon DNS Sinkhole (port non-root 5353 untuk dev)
 go run . -dns-addr 127.0.0.1:5353 -api-addr 127.0.0.1:8787 -data data/blacklist.json
+
+# Terminal 2: Jalankan aplikasi GUI native
+go run ./cmd/fj-gui -api-addr http://127.0.0.1:8787
 ```
 
-Tes pemblokiran DNS lewat terminal:
-
+Jalankan seluruh unit test:
 ```bash
-# Cek status API
-curl -s http://127.0.0.1:8787/api/health
-
-# Tambahkan domain uji coba ke blacklist
-curl -s -X POST http://127.0.0.1:8787/api/block \
-  -H "Content-Type: application/json" \
-  -d '{"domain":"contoh-slot.site","reason":"test"}'
-
-# Uji DNS sinkhole (harus mengembalikan 0.0.0.0)
-dig @127.0.0.1 -p 5353 contoh-slot.site A +short
+go test -race ./...
 ```
-
-## Instalasi Permanen
-
-- **Debian / Ubuntu (`.deb`):** Unduh paket `.deb` dari halaman **Releases** atau bangun lokal dengan `./packaging/linux-deb/build-deb.sh 0.1.0 amd64`, lalu ikuti panduan di `packaging/linux-deb/SYSTEMD-RESOLVED.md`.
-- **Arch Linux:** Gunakan `makepkg -si` di folder `packaging/linux-arch/`.
-- **Windows:** Jalankan `packaging/windows/install-dns.ps1` sebagai Administrator.
-- **macOS:** Gunakan `packaging/macos/dns-setup.sh enable`.
-- **Browser Sensor:** Pasang `sensor/userscript.js` ke ekstensi **Tampermonkey** atau **Violentmonkey** di browser Anda.
 
 ## Ekosistem Terkait
 

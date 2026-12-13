@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=FJ-Desktop Monitor
+Comment=Jalankan monitor tray dan notifikasi blokir judol FJ-Desktop saat login
+Exec=/usr/bin/fj-gui
+Icon=fj-desktop
+Terminal=false
+Categories=Network;Security;Utility;
+X-GNOME-Autostart-enabled=true

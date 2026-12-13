@@ -1,27 +1,34 @@
 # Maintainer: Yori Syahputra <https://github.com/YoriSyahputra/FJ-Desktop>
 pkgname=fj-desktop
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
-pkgdesc="Daemon DNS Sinkhole lokal dan sensor browser anti-judi online (judol)"
+pkgdesc="Daemon DNS Sinkhole anti-judi online (judol) tanpa ekstensi dan aplikasi GUI desktop native"
 arch=('x86_64' 'aarch64')
 url="https://github.com/YoriSyahputra/FJ-Desktop"
 license=('MIT')
-depends=('glibc' 'libcap')
-makedepends=('go')
+depends=('glibc' 'libcap' 'libgl' 'libx11' 'libxcursor' 'libxrandr' 'libxinerama' 'libxi' 'hicolor-icon-theme')
+makedepends=('go' 'gcc' 'pkgconf')
 install=fj-desktop.install
 source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
 sha256sums=('SKIP')
 
 build() {
   cd "FJ-Desktop-${pkgver}"
-  export CGO_ENABLED=0
-  go build -trimpath -ldflags="-s -w" -o fj-desktop .
+  CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o fj-desktop .
+  CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o fj-gui ./cmd/fj-gui
 }
 
 package() {
   cd "FJ-Desktop-${pkgver}"
 
   install -Dm755 fj-desktop "${pkgdir}/usr/bin/fj-desktop"
+  install -Dm755 fj-gui "${pkgdir}/usr/bin/fj-gui"
+  install -Dm644 assets/icon.png \
+    "${pkgdir}/usr/share/icons/hicolor/256x256/apps/fj-desktop.png"
+  install -Dm644 packaging/linux-deb/fj-desktop.desktop \
+    "${pkgdir}/usr/share/applications/fj-desktop.desktop"
+  install -Dm644 packaging/linux-deb/fj-gui.desktop \
+    "${pkgdir}/etc/xdg/autostart/fj-gui.desktop"
   install -Dm644 packaging/linux-deb/fj-desktop.service \
     "${pkgdir}/usr/lib/systemd/system/fj-desktop.service"
   install -Dm644 sensor/userscript.js \
