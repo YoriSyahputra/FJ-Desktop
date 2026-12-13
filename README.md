@@ -125,7 +125,7 @@ FJ-Desktop/
 
 ## Cara Menjalankan dari Source (Development)
 
-Pastikan **Go 1.26+** (serta header `libgl1-mesa-dev xorg-dev` di Linux untuk Fyne) sudah terpasang:
+Pastikan **Go 1.26+** (serta header `libgl1-mesa-dev xorg-dev libwayland-dev libxkbcommon-dev` di Linux untuk Fyne) sudah terpasang:
 
 ```bash
 git clone https://github.com/YoriSyahputra/FJ-Desktop.git

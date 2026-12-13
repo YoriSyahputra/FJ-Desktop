@@ -85,7 +85,7 @@ Version: ${VERSION}
 Section: net
 Priority: optional
 Architecture: ${ARCH}
-Depends: adduser, libcap2-bin, libgl1, libx11-6, libxcursor1, libxrandr2, libxinerama1, libxi6
+Depends: adduser, libcap2-bin, libgl1, libx11-6, libxcursor1, libxrandr2, libxinerama1, libxi6, libxxf86vm1, libwayland-client0, libwayland-cursor0, libwayland-egl1, libxkbcommon0
 Maintainer: Yori Syahputra <https://github.com/YoriSyahputra/FJ-Desktop>
 Description: Multi-OS anti-gambling (judol) DNS sinkhole daemon & native GUI
  FJ-Desktop menggabungkan Local DNS Sinkhole 3 lapis tanpa ekstensi dan
