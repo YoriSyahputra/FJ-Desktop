@@ -11,6 +11,9 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"fyne.io/fyne/v2"
+	fynetest "fyne.io/fyne/v2/test"
 )
 
 func TestNormalizeBaseURL(t *testing.T) {
@@ -52,6 +55,16 @@ func TestClientRESTAndSSEAutoReconnect(t *testing.T) {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/logs":
 			_ = json.NewEncoder(w).Encode([]BlockEvent{
 				{Time: "2026-12-14T03:00:00Z", Domain: "koislot.homes", Source: "dns", Reason: "local blacklist"},
+			})
+
+		case r.Method == http.MethodGet && r.URL.Path == "/api/analytics":
+			_ = json.NewEncoder(w).Encode(AnalyticsReport{
+				Range: r.URL.Query().Get("range"),
+				Date:  r.URL.Query().Get("date"),
+				Total: 11,
+				Buckets: []AnalyticsBucket{
+					{Label: "14", Count: 11, Open: 2, High: 5, Low: 1, Close: 3},
+				},
 			})
 
 		case r.Method == http.MethodGet && r.URL.Path == "/api/blacklist":
@@ -157,6 +170,18 @@ func TestClientRESTAndSSEAutoReconnect(t *testing.T) {
 		t.Fatalf("RemoveWhitelist gagal: %v", err)
 	}
 
+	rep, err := client.GetAnalytics(ctx, "month", "2026-02-14")
+	if err != nil {
+		t.Fatalf("GetAnalytics gagal: %v", err)
+	}
+	if rep.Range != "month" || rep.Date != "2026-02-14" || rep.Total != 11 || len(rep.Buckets) != 1 {
+		t.Fatalf("AnalyticsReport tidak sesuai: %+v", rep)
+	}
+	b := rep.Buckets[0]
+	if b.Open != 2 || b.High != 5 || b.Low != 1 || b.Close != 3 {
+		t.Fatalf("OHLC bucket tidak sesuai: %+v", b)
+	}
+
 	// Uji SSE auto-reconnect: koneksi pertama 503, koneksi kedua mengirim event.
 	sseCtx, sseCancel := context.WithCancel(context.Background())
 	defer sseCancel()
@@ -193,5 +218,74 @@ func TestClientRESTAndSSEAutoReconnect(t *testing.T) {
 	defer statusMu.Unlock()
 	if len(statuses) < 2 || statuses[0] != false || statuses[len(statuses)-1] != true {
 		t.Fatalf("urutan status auto-reconnect tidak sesuai: %v", statuses)
+	}
+}
+
+func TestPeriodLabelCalendarAndLeapYear(t *testing.T) {
+	cases := []struct {
+		rangeType string
+		date      time.Time
+		want      string
+	}{
+		{RangeMonth, time.Date(2024, time.February, 10, 0, 0, 0, 0, time.Local), "Februari 2024 (29 hari)"},
+		{RangeMonth, time.Date(2026, time.February, 10, 0, 0, 0, 0, time.Local), "Februari 2026 (28 hari)"},
+		{RangeMonth, time.Date(2026, time.December, 14, 0, 0, 0, 0, time.Local), "Desember 2026 (31 hari)"},
+		{RangeDay, time.Date(2026, time.December, 14, 0, 0, 0, 0, time.Local), "14 Desember 2026 (24 jam)"},
+		{RangeYear, time.Date(2026, time.December, 14, 0, 0, 0, 0, time.Local), "Tahun 2026 (12 bulan)"},
+	}
+
+	for _, tc := range cases {
+		if got := FormatPeriodLabel(tc.rangeType, tc.date); got != tc.want {
+			t.Errorf("FormatPeriodLabel(%q, %v) = %q, ingin %q", tc.rangeType, tc.date, got, tc.want)
+		}
+	}
+}
+
+func TestAnalyticsChartAllStylesAndToastDebounce(t *testing.T) {
+	a := fynetest.NewApp()
+	defer a.Quit()
+
+	p := PaletteForMode(ThemeDark)
+	chart := NewAnalyticsChart(p, ChartStyleLine)
+	chart.SetData([]AnalyticsBucket{
+		{Label: "00", Count: 0, Open: 0, High: 0, Low: 0, Close: 0},
+		{Label: "01", Count: 5, Open: 1, High: 4, Low: 0, Close: 3},
+		{Label: "02", Count: 3, Open: 3, High: 3, Low: 1, Close: 1},
+		{Label: "03", Count: 4, Open: 2, High: 2, Low: 2, Close: 2},
+	})
+
+	renderer := fynetest.TempWidgetRenderer(t, chart)
+	for _, style := range []string{ChartStyleLine, ChartStyleBar, ChartStyleArea, ChartStyleCandlestick} {
+		chart.SetStyle(style)
+		renderer.Layout(fyne.NewSize(640, 260))
+		if len(renderer.Objects()) == 0 {
+			t.Fatalf("renderer.Objects() kosong untuk gaya chart %s", style)
+		}
+	}
+
+	// Uji debounce 10 detik dan batas maksimal 3 toast aktif bersamaan.
+	tm := NewToastManager(a, nil, p, NotifyInAppOnly)
+	base := time.Now()
+	if !tm.ShouldNotify("judol.site", base) {
+		t.Fatal("ShouldNotify pertama seharusnya true")
+	}
+	if tm.ShouldNotify("judol.site", base.Add(5*time.Second)) {
+		t.Fatal("ShouldNotify dalam jendela 10 detik seharusnya false")
+	}
+	if !tm.ShouldNotify("judol.site", base.Add(11*time.Second)) {
+		t.Fatal("ShouldNotify setelah 10 detik seharusnya true")
+	}
+
+	for i := 0; i < 5; i++ {
+		tm.pushInAppToast(BlockEvent{
+			Domain: fmt.Sprintf("slot-%d.site", i),
+			Source: "judol-infra",
+		})
+	}
+	tm.mu.Lock()
+	activeLen := len(tm.active)
+	tm.mu.Unlock()
+	if activeLen != maxActiveToasts {
+		t.Fatalf("jumlah toast aktif = %d, ingin maksimal %d", activeLen, maxActiveToasts)
 	}
 }

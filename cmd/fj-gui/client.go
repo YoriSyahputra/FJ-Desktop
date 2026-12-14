@@ -34,6 +34,24 @@ type BlockEvent struct {
 	Reason string `json:"reason"`
 }
 
+// AnalyticsBucket merepresentasikan satu titik data kalender beserta nilai OHLC dari GET /api/analytics.
+type AnalyticsBucket struct {
+	Label string `json:"label"`
+	Count int    `json:"count"`
+	Open  int    `json:"open"`
+	High  int    `json:"high"`
+	Low   int    `json:"low"`
+	Close int    `json:"close"`
+}
+
+// AnalyticsReport merepresentasikan payload respons dari endpoint GET /api/analytics.
+type AnalyticsReport struct {
+	Range   string            `json:"range"`
+	Date    string            `json:"date"`
+	Total   int               `json:"total"`
+	Buckets []AnalyticsBucket `json:"buckets"`
+}
+
 // Client mengelola komunikasi HTTP REST dan stream SSE ke daemon FJ-Desktop.
 type Client struct {
 	baseURL        string
@@ -75,6 +93,23 @@ func (c *Client) GetStats(ctx context.Context) (Stats, error) {
 func (c *Client) GetLogs(ctx context.Context) ([]BlockEvent, error) {
 	var out []BlockEvent
 	err := c.doJSON(ctx, http.MethodGet, "/api/logs", nil, &out)
+	return out, err
+}
+
+func (c *Client) GetAnalytics(ctx context.Context, rangeType, dateStr string) (AnalyticsReport, error) {
+	q := url.Values{}
+	if strings.TrimSpace(rangeType) != "" {
+		q.Set("range", strings.TrimSpace(rangeType))
+	}
+	if strings.TrimSpace(dateStr) != "" {
+		q.Set("date", strings.TrimSpace(dateStr))
+	}
+	path := "/api/analytics"
+	if encoded := q.Encode(); encoded != "" {
+		path += "?" + encoded
+	}
+	var out AnalyticsReport
+	err := c.doJSON(ctx, http.MethodGet, path, nil, &out)
 	return out, err
 }
 

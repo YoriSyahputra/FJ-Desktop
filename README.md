@@ -1,7 +1,7 @@
 <div align="center">
   <img src="assets/logo.svg" alt="FJ-Desktop Logo" width="180" />
-  <h1>FJ-Desktop (Fuck Judol) v0.2.0</h1>
-  <p><strong>Blokir situs judi online (judol) secara permanen di semua browser tanpa ekstensi, dilengkapi aplikasi desktop GUI native.</strong></p>
+  <h1>FJ-Desktop (Fuck Judol) v0.3.0</h1>
+  <p><strong>Blokir situs judi online (judol) secara permanen di semua browser tanpa ekstensi, dilengkapi Dashboard Analitik Kalender &amp; GUI desktop native.</strong></p>
 
   <p>
     <img src="https://img.shields.io/badge/Go-1.26+-00ADD8?style=flat&logo=go&logoColor=white" alt="Go" />
@@ -13,41 +13,47 @@
 
 ---
 
-## Tentang FJ-Desktop v0.2.0
+## Tentang FJ-Desktop v0.3.0
 
-Pada **v0.2.0**, **FJ-Desktop** berevolusi menjadi **Zero-Extension DNS Blocker + Native GUI**: pengguna awam tidak lagi perlu memasang Tampermonkey atau skrip browser apa pun. Cukup pasang satu paket sesuai OS, seluruh browser dan aplikasi di perangkat terlindungi otomatis sekaligus dapat dipantau lewat dashboard desktop `fj-gui` (System Tray + notifikasi OS).
+**FJ-Desktop** adalah **Zero-Extension DNS Blocker + Native GUI**: pengguna awam tidak perlu memasang ekstensi browser atau Tampermonkey. Cukup pasang satu paket sesuai OS, seluruh browser dan aplikasi di perangkat terlindungi oleh **4 lapis pertahanan otomatis**, dilengkapi aplikasi desktop modern `fj-gui` (grafik kalender interaktif, tema Dark/Light, Live Monitor ber-badge warna, dan Custom Toast Notification).
 
-### Arsitektur Pertahanan 3 Lapis + Native GUI
+### Arsitektur Pertahanan 4 Lapis Zero-Extension (v0.3.0)
 
 ```text
 [Semua Browser & Aplikasi di OS]
        │
-       ├── 1. Lapis 1 (Blocklist Komunitas & Lokal)
-       │      ├── Daftar blokir lokal (data/blacklist.json) + Whitelist aman
+       ├── 1. Lapis 1 — Blocklist Komunitas & Lokal
+       │      ├── Daftar blokir lokal (data/blacklist.json) + Whitelist platform aman diperluas
        │      └── Auto-sync HaGeZi Gambling Blocklist tiap 24 jam (cache offline aman)
        │
-       ├── 2. Lapis 2 (DNS Sinkhole + Canary Anti-DoH :53)
+       ├── 2. Lapis 2 — DNS Sinkhole + Anti-DoH + Judol-Infra Blocker (:53)
        │      ├── use-application-dns.net ──► NXDOMAIN (Firefox patuh ke DNS lokal)
-       │      ├── Domain terblokir          ──► 0.0.0.0 / :: / NXDOMAIN
-       │      └── Domain baru               ──► Forward ke 1.1.1.1/8.8.8.8 (TTL dipangkas 5s)
-       │                                           │
-       │                                           ▼
-       └── 3. Lapis 3 (Async Headless HTTP Inspector, 4 Worker, tanpa Chromium)
-              ├── Pindai DomainKeywords (+2), AssetKeywords <script>/<link> SPA (+2),
-              │   CoreKeywords (+1), PageKeywords (+1), <meta>, dan img/amp-img alt
-              └── Skor >= 3 ──► Auto-Block Permanen + Pancar SSE (/api/events)
+       │      ├── Prefiks API judol (jp-api.*, rtp-api.*, slot-api.*, dll.) ──► Sinkhole langsung
+       │      └── Domain baru web         ──► Pre-flight HTTP Inspector (maks 1.2s / TTL 0 fallback)
+       │
+       ├── 3. Lapis 3 — Hardened Headless HTTP Inspector (gzip + anti-cloaking, tanpa Chromium)
+       │      ├── Kirim Accept-Encoding: gzip + dekompresi gzip otomatis
+       │      ├── Deteksi challenge Cloudflare/WAF ("Just a moment...", cf-mitigated) ──► unverified
+       │      └── Skoring HTML/Meta/AMP/SPA ──► Skor >= 3 ──► Auto-Block + Event SSE
+       │
+       └── 4. Lapis 4 — DNS Temporal Correlation Engine (Jendela 5 Detik)
+              ├── Mengaitkan panggilan API judol-infra dengan domain web pemicu dalam 5 detik terakhir
+              ├── Memprioritaskan domain unverified (di balik Cloudflare) dan melewati whitelist
+              └── Situs resmi (.go.id/.ac.id) hanya memicu peringatan; lainnya auto-block + SSE
                                                    │
                                                    ▼
-                                  [FJ-GUI Native (Fyne v2 + Tray + Notifikasi OS)]
+                  [Persistent Calendar Analytics (/api/analytics) + FJ-GUI Native v0.3.0]
 ```
 
 ## Fitur Utama
 
-- **Zero-Extension (Berlaku untuk Semua Browser):** Bekerja di Chrome, Firefox, Edge, Brave, Safari, hingga aplikasi desktop tanpa ekstensi browser.
-- **Anti-SPA & Anti-AMP:** Inspector HTTP ringan memindai tag `<meta>`, atribut `alt` pada `img`/`amp-img`, dan URL bundle `<script src>` / `<link href>` untuk menangkap situs modern.
-- **Canary Anti-DoH + TTL Guard 5 Detik:** Mencegah Firefox melewati DNS lokal dan membatasi cache DNS domain baru ke 5 detik saat inspeksi latar belakang berlangsung.
-- **Aplikasi GUI Native (`fj-gui`):** Dibangun dengan Fyne v2 (tanpa Chromium/Electron), menyediakan System Tray, notifikasi OS real-time via SSE, tab *Dashboard*, *Live Monitor*, *Blacklist*, dan *Whitelist*.
-- **Tahan Offline & Ringan:** Cache blocklist komunitas lokal membuat daemon tetap berjalan normal saat internet putus atau lambat.
+- **Zero-Extension di Semua Browser:** Melindungi Chrome, Firefox, Edge, Brave, Safari, hingga aplikasi desktop tanpa perlu memasang ekstensi.
+- **Tahan Cloudflare Challenge & Kompresi `gzip`:** Inspector kini memaksa `Accept-Encoding: gzip` serta menandai situs yang tertahan WAF/Cloudflare sebagai `unverified` (tidak pernah lolos ke safe-cache 24 jam).
+- **Deteksi Infrastruktur Backend & Korelasi DNS 5 Detik:** Memblokir panggilan API jackpot jaringan judol (`jp-api.`, `slot-api.`, `rtp-api.`, dll.) dan otomatis menelusuri situs korban injeksi di balik Cloudflare yang memicunya.
+- **Dashboard & Grafik Kalender Interaktif (`fj-gui`):**
+  - Desain desktop modern non-flat dengan **Left Sidebar Navigation**, **Dark Mode (default) & Light Mode**, 4 kartu KPI berwarna, serta **Status Pill** Online/Offline.
+  - Grafik vektor kalender asli (`Hari` 24 jam, `Minggu` 7 hari, `Bulan` 28/29/30/31 hari akurat termasuk tahun kabisat, `Tahun` 12 bulan) dengan **4 gaya chart**: *Line*, *Bar*, *Area*, dan *Candlestick (OHLC)*.
+  - **Custom Toast Notification:** Toast bergaya kartu modern dengan debounce 10 detik per domain, antrean maks 3 toast, auto-dismiss 4 detik, serta 4 mode notifikasi persisten di menu **Settings**.
 
 ---
 
@@ -58,13 +64,15 @@ Unduh rilis terbaru dari halaman [**GitHub Releases**](https://github.com/YoriSy
 ### 1. Debian / Ubuntu / Linux Mint (`.deb`)
 Satu paket `.deb` sudah berisi daemon `fj-desktop`, aplikasi GUI `fj-gui`, ikon menu aplikasi, dan autostart tray:
 ```bash
-sudo apt install ./fj-desktop_0.2.0_amd64.deb
+sudo apt install ./fj-desktop_0.3.0_amd64.deb
 ```
 Lalu arahkan `systemd-resolved` ke DNS lokal sesuai panduan `/usr/share/doc/fj-desktop/SYSTEMD-RESOLVED.md` dan aktifkan daemon:
 ```bash
 sudo systemctl enable --now fj-desktop.service
 ```
 Buka **FJ-Desktop** dari menu aplikasi desktop (atau akan muncul otomatis di System Tray saat login berikutnya).
+
+> **Catatan XFCE / Linux Desktop:** Jika ikon System Tray FJ-Desktop tidak terlihat di panel XFCE, pastikan plugin **Status Tray Plugin** (atau *Status Notifier Plugin*) sudah ditambahkan ke Panel XFCE (*Panel Preferences -> Items -> Add -> Status Tray Plugin*).
 
 ### 2. Arch Linux (`PKGBUILD`)
 ```bash
@@ -75,7 +83,7 @@ sudo systemctl enable --now fj-desktop.service
 *(Ikuti panduan `/usr/share/doc/fj-desktop/SYSTEMD-RESOLVED.md` jika memakai `systemd-resolved`.)*
 
 ### 3. Windows 10 / 11 (`.zip`)
-1. Ekstrak `fj-desktop_0.2.0_windows_amd64.zip`.
+1. Ekstrak `fj-desktop_0.3.0_windows_amd64.zip`.
 2. Klik kanan PowerShell -> **Run as Administrator**, masuk ke folder ekstrak, lalu jalankan:
    ```powershell
    .\install-dns.ps1
@@ -87,7 +95,7 @@ sudo systemctl enable --now fj-desktop.service
    ```
 
 ### 4. macOS Apple Silicon & Intel (`.tar.gz`)
-1. Ekstrak `fj-desktop_0.2.0_macos_arm64.tar.gz` (atau `amd64` untuk Mac Intel).
+1. Ekstrak `fj-desktop_0.3.0_macos_arm64.tar.gz` (atau `amd64` untuk Mac Intel).
 2. Jalankan installer satu langkah di Terminal:
    ```bash
    sudo ./install-macos.sh
@@ -100,27 +108,28 @@ sudo systemctl enable --now fj-desktop.service
 
 ---
 
-## Struktur Proyek (v0.2.0)
+## Struktur Proyek (v0.3.0)
 
 ```text
 FJ-Desktop/
 ├── assets/
 │   ├── logo.svg              # Logo vektor FJ-Desktop
-│   ├── icon.png              # Ikon 256x256 PNG untuk window & tray GUI
+│   ├── icon.png              # Ikon 256x256 PNG untuk window, tray, & toast GUI
 │   └── embed.go              # //go:embed icon.png
 ├── cmd/
-│   └── fj-gui/               # Aplikasi GUI native Fyne v2 + klien HTTP/SSE
+│   └── fj-gui/               # Aplikasi GUI native Fyne v2 (sidebar, chart, theme, toast)
 ├── internal/
-│   ├── store/                # Blacklist, whitelist, ring buffer log, SSE broadcaster
+│   ├── store/                # Blacklist, whitelist diperluas, ring buffer log, SSE hook
+│   ├── analytics/            # Persistent analytics.json (per jam + q1..q4, OHLC kalender)
 │   ├── blocklist/            # Auto-sync HaGeZi Gambling list + cache lokal 24 jam
-│   ├── inspector/            # Async HTTP HTML/AMP/SPA inspector + keywords.go
-│   ├── api/                  # Local HTTP API (127.0.0.1:8787) + /api/events (SSE)
-│   └── dns/                  # Local DNS Sinkhole (UDP/TCP) + Anti-DoH + Short-TTL
+│   ├── inspector/            # Hardened HTTP HTML/AMP/SPA/gzip inspector + keywords.go
+│   ├── api/                  # Local HTTP API (127.0.0.1:8787) + /api/analytics + /api/events
+│   └── dns/                  # Local DNS Sinkhole + judol-infra + temporal correlation.go
 ├── sensor/                   # (Opsional / Legacy) userscript.js untuk power user
 ├── packaging/                # Paket .deb, Arch PKGBUILD, Windows PowerShell, macOS app
 ├── data/blacklist.json       # Database domain terblokir lokal
 ├── main.go                   # Entry point daemon fj-desktop
-└── SPEC.md                   # Spesifikasi teknis v0.2.0
+└── SPEC.md                   # Spesifikasi teknis v0.3.0
 ```
 
 ## Cara Menjalankan dari Source (Development)
