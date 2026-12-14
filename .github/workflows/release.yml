@@ -14,7 +14,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             platform: linux
           - os: windows-latest
             platform: windows
@@ -37,23 +37,40 @@ jobs:
         if: matrix.platform == 'linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgl1-mesa-dev xorg-dev libwayland-dev libxkbcommon-dev pkg-config
+          sudo apt-get install -y libgl1-mesa-dev xorg-dev libwayland-dev libxkbcommon-dev pkg-config binutils
 
       - name: Run unit tests
         if: matrix.platform == 'linux'
         run: go test -race ./...
 
-      - name: Build Linux binaries & .deb package
+      - name: Build Linux binaries & .deb package (x86-64-v1 baseline)
         if: matrix.platform == 'linux'
         shell: bash
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           mkdir -p dist
+          export GOAMD64=v1
+          export CGO_CFLAGS="-march=x86-64 -mtune=generic"
+          export CGO_CXXFLAGS="-march=x86-64 -mtune=generic"
+
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/fj-desktop-linux-amd64 .
           CGO_ENABLED=1 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/fj-gui-linux-amd64 ./cmd/fj-gui
+
           chmod +x packaging/linux-deb/build-deb.sh
           BIN_PATH=dist/fj-desktop-linux-amd64 GUI_BIN_PATH=dist/fj-gui-linux-amd64 OUT_DIR=dist \
             ./packaging/linux-deb/build-deb.sh "${VERSION}" amd64
+
+      - name: Verify Linux GUI CPU ISA baseline (reject x86-64-v3/v4)
+        if: matrix.platform == 'linux'
+        shell: bash
+        run: |
+          ELF_NOTES="$(readelf -n dist/fj-gui-linux-amd64)"
+          echo "${ELF_NOTES}"
+          if echo "${ELF_NOTES}" | grep -E "x86-64-v[34]"; then
+            echo "ERROR: dist/fj-gui-linux-amd64 mengandung instruksi x86-64-v3/v4 (tidak kompatibel di CPU non-AVX2)!" >&2
+            exit 1
+          fi
+          echo "OK: dist/fj-gui-linux-amd64 kompatibel dengan baseline x86-64-v1."
 
       - name: Build Windows binaries & zip bundle
         if: matrix.platform == 'windows'
@@ -101,7 +118,7 @@ jobs:
 
   release:
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     steps:
       - name: Download all artifacts

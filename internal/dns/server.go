@@ -14,9 +14,10 @@ import (
 )
 
 const (
-	DefaultAddr     = "127.0.0.1:5353"
-	canaryDoHDomain = "use-application-dns.net"
-	shortInspectTTL = 5
+	DefaultAddr             = "127.0.0.1:5353"
+	DefaultPreFlightTimeout = 1200 * time.Millisecond
+	canaryDoHDomain         = "use-application-dns.net"
+	zeroInspectTTL          = 0
 )
 
 var defaultUpstreams = []string{
@@ -29,20 +30,22 @@ type BlockChecker interface {
 	IsBlocked(domain string) bool
 }
 
-// DomainInspector menangani pemindaian HTTP asinkron untuk domain baru yang belum dikenal.
+// DomainInspector menangani pemindaian pre-flight sinkron terbatas (1.2s) dan background (3s) untuk domain baru.
 type DomainInspector interface {
 	Enqueue(domain string) bool
 	IsSafe(domain string) bool
+	InspectPreFlight(ctx context.Context, domain string, maxWait time.Duration) (blocked bool, completed bool)
 }
 
 // Server menjalankan Local DNS Sinkhole (UDP & TCP) dengan Canary Anti-DoH,
-// pengecekan Store & Community Blocklist, serta pemicu Inspector asinkron.
+// pengecekan Store & Community Blocklist, serta Bounded Synchronous Pre-Flight Inspector.
 type Server struct {
-	addr      string
-	store     *store.Store
-	blocklist BlockChecker
-	inspector DomainInspector
-	upstreams []string
+	addr             string
+	store            *store.Store
+	blocklist        BlockChecker
+	inspector        DomainInspector
+	upstreams        []string
+	preFlightTimeout time.Duration
 
 	udpServer *mdns.Server
 	tcpServer *mdns.Server
@@ -71,12 +74,13 @@ func NewServer(addr string, s *store.Store, upstreams ...string) (*Server, error
 	}
 
 	srv := &Server{
-		addr:      addr,
-		store:     s,
-		upstreams: ups,
-		udpClient: &mdns.Client{Net: "udp", Timeout: 3 * time.Second},
-		tcpClient: &mdns.Client{Net: "tcp", Timeout: 3 * time.Second},
-		readyCh:   make(chan struct{}),
+		addr:             addr,
+		store:            s,
+		upstreams:        ups,
+		preFlightTimeout: DefaultPreFlightTimeout,
+		udpClient:        &mdns.Client{Net: "udp", Timeout: 3 * time.Second},
+		tcpClient:        &mdns.Client{Net: "tcp", Timeout: 3 * time.Second},
+		readyCh:          make(chan struct{}),
 	}
 
 	var startedWg sync.WaitGroup
@@ -113,9 +117,16 @@ func (s *Server) SetBlocklist(bl BlockChecker) {
 	s.blocklist = bl
 }
 
-// SetInspector memasang worker inspector asinkron pada DNS server.
+// SetInspector memasang worker inspector pada DNS server.
 func (s *Server) SetInspector(insp DomainInspector) {
 	s.inspector = insp
+}
+
+// SetPreFlightTimeout mengubah batas tunggu maksimum pre-flight sinkron (default 1.2 detik).
+func (s *Server) SetPreFlightTimeout(d time.Duration) {
+	if d > 0 {
+		s.preFlightTimeout = d
+	}
 }
 
 // Ready mengembalikan channel yang tertutup saat listener UDP dan TCP siap menerima query.
@@ -153,10 +164,12 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	return errors.Join(errUDP, errTCP)
 }
 
-// ServeDNS memproses query DNS dalam 3 tahap:
+// ServeDNS memproses query DNS:
 // 1. Canary Anti-DoH Firefox (use-application-dns.net -> NXDOMAIN)
 // 2. Whitelist -> Store Blacklist -> Community Blocklist
-// 3. Forward ke upstream + batasi TTL 5 detik & trigger Inspector untuk domain baru.
+// 3. Forward upstream + Bounded Synchronous Pre-Flight (maks 1.2s) untuk domain web baru:
+//   - Jika terdeteksi judol dalam <= 1.2s: langsung balas sinkhole 0.0.0.0 / :: seketika.
+//   - Jika melebihi 1.2s: balas jawaban upstream dengan TTL = 0 sambil lanjut inspeksi di background.
 func (s *Server) ServeDNS(w mdns.ResponseWriter, r *mdns.Msg) {
 	if len(r.Question) == 0 {
 		msg := new(mdns.Msg)
@@ -202,16 +215,35 @@ func (s *Server) ServeDNS(w mdns.ResponseWriter, r *mdns.Msg) {
 		return
 	}
 
-	// Untuk domain baru yang belum terverifikasi aman, batasi TTL ke 5 detik sambil dipindai Inspector.
-	if !whitelisted && s.inspector != nil && !s.inspector.IsSafe(norm) {
-		capResponseTTL(resp, shortInspectTTL)
-		if resp.Rcode == mdns.RcodeSuccess {
+	if !whitelisted && s.inspector != nil && !s.inspector.IsSafe(norm) && resp.Rcode == mdns.RcodeSuccess {
+		if isWebQueryType(q.Qtype) {
+			blocked, completed := s.inspector.InspectPreFlight(context.Background(), norm, s.preFlightTimeout)
+			if blocked || s.store.IsBlocked(norm) {
+				// Inspector sudah mencatat & menyiarkan event SSE; langsung kirim balasan sinkhole tanpa mengirim IP asli.
+				qtypeStr := mdns.TypeToString[q.Qtype]
+				if qtypeStr == "" {
+					qtypeStr = "OTHER"
+				}
+				log.Printf("[BLOCKED] %s (%s) [pre-flight]", norm, qtypeStr)
+				_ = w.WriteMsg(buildSinkholeReply(r, q))
+				return
+			}
+			// Jika melewati 1.2 detik atau belum masuk safeCache (misal situs resmi terinjeksi), paksa TTL = 0.
+			if !completed || !s.inspector.IsSafe(norm) {
+				capResponseTTL(resp, zeroInspectTTL)
+			}
+		} else {
+			capResponseTTL(resp, zeroInspectTTL)
 			s.inspector.Enqueue(norm)
 		}
 	}
 
 	resp.Id = r.Id
 	_ = w.WriteMsg(resp)
+}
+
+func isWebQueryType(qtype uint16) bool {
+	return qtype == mdns.TypeA || qtype == mdns.TypeAAAA || qtype == mdns.TypeHTTPS
 }
 
 func (s *Server) handleBlocked(w mdns.ResponseWriter, r *mdns.Msg, q mdns.Question, norm, source, reason string) {
@@ -262,6 +294,11 @@ func buildSinkholeReply(r *mdns.Msg, q mdns.Question) *mdns.Msg {
 
 func capResponseTTL(msg *mdns.Msg, maxTTL uint32) {
 	for _, rr := range msg.Answer {
+		if hdr := rr.Header(); hdr != nil && hdr.Ttl > maxTTL {
+			hdr.Ttl = maxTTL
+		}
+	}
+	for _, rr := range msg.Ns {
 		if hdr := rr.Header(); hdr != nil && hdr.Ttl > maxTTL {
 			hdr.Ttl = maxTTL
 		}

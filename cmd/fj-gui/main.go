@@ -235,7 +235,9 @@ func (g *guiApp) buildMonitorTab() fyne.CanvasObject {
 			sub := vbox.Objects[1].(*widget.Label)
 
 			src := strings.ToUpper(ev.Source)
-			if src == "" {
+			if ev.Source == "compromised-official" {
+				src = "PERINGATAN SITUS RESMI"
+			} else if src == "" {
 				src = "DNS"
 			}
 			top.SetText(fmt.Sprintf("%s  |  %s  [%s]", formatEventTime(ev.Time), ev.Domain, src))
@@ -560,12 +562,16 @@ func (g *guiApp) maybeSendNotification(ev BlockEvent) {
 	g.lastNotified[ev.Domain] = now
 	g.notifyMu.Unlock()
 
+	title := "FJ-Desktop: Judol Diblokir"
+	if ev.Source == "compromised-official" {
+		title = "FJ-Desktop: Peringatan Situs Resmi Terinjeksi"
+	}
 	body := ev.Domain
 	if ev.Reason != "" {
 		body = fmt.Sprintf("%s — %s", ev.Domain, ev.Reason)
 	}
 	fyne.Do(func() {
-		g.app.SendNotification(fyne.NewNotification("FJ-Desktop: Judol Diblokir", body))
+		g.app.SendNotification(fyne.NewNotification(title, body))
 	})
 }
 

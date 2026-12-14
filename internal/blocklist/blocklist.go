@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -19,33 +20,39 @@ import (
 )
 
 const (
-	DefaultURL      = "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/domains/gambling.txt"
+	DefaultURL      = "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/gambling-onlydomains.txt"
 	RefreshInterval = 24 * time.Hour
-	maxDownloadSize = 32 * 1024 * 1024
+	maxDownloadSize = 64 * 1024 * 1024
 )
 
-// Blocklist mengelola daftar domain judi publik dengan cache file lokal
-// dan pembaruan berkala setiap 24 jam secara thread-safe.
-type Blocklist struct {
-	mu        sync.RWMutex
-	domains   map[string]struct{}
-	cachePath string
-	sourceURL string
-	client    *http.Client
+// DefaultURLs menyediakan rantai fallback sumber blocklist judi publik yang terverifikasi aktif (HTTP 200).
+var DefaultURLs = []string{
+	DefaultURL,
+	"https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/wildcard/gambling-onlydomains.txt",
+	"https://raw.githubusercontent.com/StevenBlack/hosts/master/alternates/gambling-only/hosts",
+	"https://blocklistproject.github.io/Lists/gambling.txt",
 }
 
-// New membuat instance Blocklist dan langsung memuat cache lokal jika sudah ada di disk.
-func New(cachePath, sourceURL string) *Blocklist {
-	if strings.TrimSpace(sourceURL) == "" {
-		sourceURL = DefaultURL
-	}
+// Blocklist mengelola daftar domain judi publik dengan multi-URL fallback,
+// cache file lokal, dan pembaruan berkala setiap 24 jam secara thread-safe.
+type Blocklist struct {
+	mu         sync.RWMutex
+	domains    map[string]struct{}
+	cachePath  string
+	sourceURLs []string
+	client     *http.Client
+}
+
+// New membuat instance Blocklist dengan dukungan multi-URL fallback dan langsung memuat cache lokal jika ada.
+func New(cachePath string, sourceURLs ...string) *Blocklist {
+	urls := resolveSourceURLs(sourceURLs)
 
 	b := &Blocklist{
-		domains:   make(map[string]struct{}),
-		cachePath: cachePath,
-		sourceURL: sourceURL,
+		domains:    make(map[string]struct{}),
+		cachePath:  cachePath,
+		sourceURLs: urls,
 		client: &http.Client{
-			Timeout: 20 * time.Second,
+			Timeout: 30 * time.Second,
 		},
 	}
 
@@ -56,6 +63,27 @@ func New(cachePath, sourceURL string) *Blocklist {
 	}
 
 	return b
+}
+
+func resolveSourceURLs(inputs []string) []string {
+	var cleaned []string
+	for _, raw := range inputs {
+		for _, part := range strings.Split(raw, ",") {
+			u := strings.TrimSpace(part)
+			if u != "" {
+				cleaned = append(cleaned, u)
+			}
+		}
+	}
+
+	if len(cleaned) == 0 {
+		return append([]string(nil), DefaultURLs...)
+	}
+	// Jika hanya diberi DefaultURL bawaan CLI, sertakan pula seluruh URL fallback resmi.
+	if len(cleaned) == 1 && cleaned[0] == DefaultURL {
+		return append([]string(nil), DefaultURLs...)
+	}
+	return cleaned
 }
 
 // Start menjalankan pembaruan otomatis di background: unduh segera jika cache
@@ -84,46 +112,67 @@ func (b *Blocklist) Start(ctx context.Context) {
 	}()
 }
 
-// Refresh mengunduh daftar domain terbaru dari sourceURL dan menyimpannya ke cache lokal secara atomic.
+// Refresh mencoba mengunduh daftar domain dari sourceURLs secara berurutan (fallback jika gagal/404).
 func (b *Blocklist) Refresh(ctx context.Context) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, b.sourceURL, nil)
-	if err != nil {
-		return err
+	var errs []error
+
+	for idx, srcURL := range b.sourceURLs {
+		raw, parsed, err := b.fetchAndParse(ctx, srcURL)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", srcURL, err))
+			if idx+1 < len(b.sourceURLs) {
+				log.Printf("[BLOCKLIST] sumber %s gagal (%v), mencoba fallback berikutnya...", srcURL, err)
+			}
+			continue
+		}
+
+		if b.cachePath != "" {
+			if err := writeCacheAtomic(b.cachePath, raw); err != nil {
+				log.Printf("[BLOCKLIST] peringatan: gagal menyimpan cache ke %s: %v", b.cachePath, err)
+			}
+		}
+
+		b.mu.Lock()
+		b.domains = parsed
+		b.mu.Unlock()
+
+		log.Printf("[BLOCKLIST] berhasil menyinkronkan %d domain komunitas dari %s", len(parsed), srcURL)
+		return nil
 	}
-	req.Header.Set("User-Agent", "FJ-Desktop/0.2.0")
+
+	if len(errs) == 0 {
+		return errors.New("tidak ada URL sumber blocklist yang dikonfigurasi")
+	}
+	return errors.Join(errs...)
+}
+
+func (b *Blocklist) fetchAndParse(ctx context.Context, srcURL string) ([]byte, map[string]struct{}, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, srcURL, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	req.Header.Set("User-Agent", "FJ-Desktop/0.2.1")
 
 	resp, err := b.client.Do(req)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("status HTTP tidak valid: %d", resp.StatusCode)
+		return nil, nil, fmt.Errorf("status HTTP tidak valid: %d", resp.StatusCode)
 	}
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxDownloadSize))
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 
 	parsed := parseDomainList(bytes.NewReader(raw))
 	if len(parsed) == 0 {
-		return errors.New("daftar blocklist yang diunduh kosong")
+		return nil, nil, errors.New("daftar blocklist yang diunduh kosong")
 	}
-
-	if b.cachePath != "" {
-		if err := writeCacheAtomic(b.cachePath, raw); err != nil {
-			log.Printf("[BLOCKLIST] peringatan: gagal menyimpan cache ke %s: %v", b.cachePath, err)
-		}
-	}
-
-	b.mu.Lock()
-	b.domains = parsed
-	b.mu.Unlock()
-
-	log.Printf("[BLOCKLIST] berhasil menyinkronkan %d domain komunitas", len(parsed))
-	return nil
+	return raw, parsed, nil
 }
 
 // IsBlocked memeriksa apakah domain atau induknya terdaftar pada blocklist komunitas.
@@ -182,10 +231,13 @@ func (b *Blocklist) loadFromCache() (int, error) {
 	return len(parsed), nil
 }
 
-// parseDomainList mem-parsing format daftar domain per baris maupun format hosts (0.0.0.0 domain.com).
+// parseDomainList mendukung format plain domain, wildcard (*.domain.com),
+// hosts (0.0.0.0 domain.com), dan sintaks AdBlock sederhana (||domain.com^).
 func parseDomainList(r io.Reader) map[string]struct{} {
 	out := make(map[string]struct{})
 	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "!") {
@@ -200,22 +252,39 @@ func parseDomainList(r io.Reader) map[string]struct{} {
 		}
 
 		candidate := fields[0]
-		if (candidate == "0.0.0.0" || candidate == "127.0.0.1" || candidate == "::" || candidate == "::1") && len(fields) >= 2 {
+		if isHostsPrefixIP(candidate) && len(fields) >= 2 {
 			candidate = fields[1]
 		}
-		// Dukungan ringan untuk sintaks AdBlock sederhana: ||domain.com^
 		candidate = strings.TrimPrefix(candidate, "||")
+		candidate = strings.TrimPrefix(candidate, "*.")
 		if caret := strings.IndexByte(candidate, '^'); caret != -1 {
 			candidate = candidate[:caret]
 		}
 
 		norm := store.NormalizeDomain(candidate)
-		if norm == "" || norm == "localhost" || norm == "0.0.0.0" || norm == "127.0.0.1" || norm == "::1" || strings.Contains(norm, "/") {
+		if !isBlockablePublicDomain(norm) {
 			continue
 		}
 		out[norm] = struct{}{}
 	}
 	return out
+}
+
+func isHostsPrefixIP(s string) bool {
+	return s == "0.0.0.0" || s == "127.0.0.1" || s == "::" || s == "::1" || s == "255.255.255.255" || strings.HasPrefix(s, "fe80:")
+}
+
+func isBlockablePublicDomain(norm string) bool {
+	if norm == "" || !strings.Contains(norm, ".") || strings.Contains(norm, "/") {
+		return false
+	}
+	if norm == "localhost.localdomain" || strings.HasSuffix(norm, ".localhost") || strings.HasSuffix(norm, ".local") {
+		return false
+	}
+	if net.ParseIP(norm) != nil {
+		return false
+	}
+	return true
 }
 
 func writeCacheAtomic(path string, data []byte) error {

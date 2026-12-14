@@ -3,11 +3,14 @@ package dns
 import (
 	"context"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/YoriSyahputra/FJ-Desktop/internal/inspector"
 	"github.com/YoriSyahputra/FJ-Desktop/internal/store"
 	mdns "github.com/miekg/dns"
 )
@@ -39,6 +42,11 @@ func (m *mockInspector) IsSafe(domain string) bool {
 	return m.safe[domain]
 }
 
+func (m *mockInspector) InspectPreFlight(_ context.Context, domain string, _ time.Duration) (bool, bool) {
+	m.Enqueue(domain)
+	return false, false
+}
+
 func (m *mockInspector) EnqueuedList() []string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -49,7 +57,6 @@ func (m *mockInspector) EnqueuedList() []string {
 
 func freeLoopbackAddr(t *testing.T) string {
 	t.Helper()
-	// Cari port yang tersedia baik di TCP maupun UDP pada 127.0.0.1.
 	for i := 0; i < 10; i++ {
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
@@ -105,7 +112,7 @@ func startMockUpstream(t *testing.T) string {
 	return addr
 }
 
-func TestSinkholeCanaryBlocklistAndShortTTL(t *testing.T) {
+func TestSinkholeCanaryBlocklistAndZeroTTL(t *testing.T) {
 	st, err := store.New(filepath.Join(t.TempDir(), "blacklist.json"))
 	if err != nil {
 		t.Fatalf("gagal membuat store: %v", err)
@@ -152,65 +159,129 @@ func TestSinkholeCanaryBlocklistAndShortTTL(t *testing.T) {
 	qDoH := new(mdns.Msg)
 	qDoH.SetQuestion("use-application-dns.net.", mdns.TypeA)
 	respDoH, _, err := udpClient.Exchange(qDoH, sinkholeAddr)
-	if err != nil {
-		t.Fatalf("query canary DoH gagal: %v", err)
-	}
-	if respDoH.Rcode != mdns.RcodeNameError {
-		t.Fatalf("canary DoH rcode = %d, ingin NXDOMAIN (%d)", respDoH.Rcode, mdns.RcodeNameError)
+	if err != nil || respDoH.Rcode != mdns.RcodeNameError {
+		t.Fatalf("canary DoH gagal: err=%v rcode=%v", err, respDoH)
 	}
 
-	// 2. Domain terblokir di Store (A via UDP) -> 0.0.0.0
+	// 2. Domain terblokir di Store (A via UDP & AAAA via TCP)
 	qA := new(mdns.Msg)
 	qA.SetQuestion("rtp.koislot.homes.", mdns.TypeA)
 	respA, _, err := udpClient.Exchange(qA, sinkholeAddr)
-	if err != nil {
-		t.Fatalf("query A gagal: %v", err)
-	}
-	if len(respA.Answer) != 1 || respA.Answer[0].(*mdns.A).A.String() != "0.0.0.0" {
-		t.Fatalf("A record sinkhole tidak sesuai: %+v", respA.Answer)
+	if err != nil || len(respA.Answer) != 1 || respA.Answer[0].(*mdns.A).A.String() != "0.0.0.0" {
+		t.Fatalf("A record sinkhole tidak sesuai: err=%v ans=%+v", err, respA)
 	}
 
-	// 3. Domain terblokir di Store (AAAA via TCP) -> ::
 	qAAAA := new(mdns.Msg)
 	qAAAA.SetQuestion("koislot.homes.", mdns.TypeAAAA)
 	respAAAA, _, err := tcpClient.Exchange(qAAAA, sinkholeAddr)
-	if err != nil {
-		t.Fatalf("query AAAA via TCP gagal: %v", err)
-	}
-	if len(respAAAA.Answer) != 1 || respAAAA.Answer[0].(*mdns.AAAA).AAAA.String() != "::" {
-		t.Fatalf("AAAA record sinkhole tidak sesuai: %+v", respAAAA.Answer)
+	if err != nil || len(respAAAA.Answer) != 1 || respAAAA.Answer[0].(*mdns.AAAA).AAAA.String() != "::" {
+		t.Fatalf("AAAA record sinkhole tidak sesuai: err=%v ans=%+v", err, respAAAA)
 	}
 
-	// 4. Domain terblokir di Community Blocklist -> 0.0.0.0
+	// 3. Domain terblokir di Community Blocklist -> 0.0.0.0
 	qComm := new(mdns.Msg)
 	qComm.SetQuestion("communityjudol.org.", mdns.TypeA)
 	respComm, _, err := udpClient.Exchange(qComm, sinkholeAddr)
-	if err != nil {
-		t.Fatalf("query community blocklist gagal: %v", err)
-	}
-	if len(respComm.Answer) != 1 || respComm.Answer[0].(*mdns.A).A.String() != "0.0.0.0" {
-		t.Fatalf("community blocklist seharusnya mengembalikan 0.0.0.0, dapat: %+v", respComm.Answer)
+	if err != nil || len(respComm.Answer) != 1 || respComm.Answer[0].(*mdns.A).A.String() != "0.0.0.0" {
+		t.Fatalf("community blocklist gagal: err=%v ans=%+v", err, respComm)
 	}
 
-	// 5. Domain baru -> diteruskan ke upstream, TTL dipangkas jadi <= 5 detik, dan masuk antrean Inspector.
+	// 4. Domain yang melewati batas waktu pre-flight -> diteruskan dengan TTL = 0.
 	qNew := new(mdns.Msg)
 	qNew.SetQuestion("domainbaru.com.", mdns.TypeA)
 	respNew, _, err := udpClient.Exchange(qNew, sinkholeAddr)
+	if err != nil || len(respNew.Answer) != 1 {
+		t.Fatalf("query domain baru gagal: err=%v resp=%+v", err, respNew)
+	}
+	if gotTTL := respNew.Answer[0].Header().Ttl; gotTTL != 0 {
+		t.Fatalf("TTL saat pre-flight timeout = %d, ingin 0", gotTTL)
+	}
+}
+
+func TestSyncPreFlightBlocksFirstQueryAndSlowFallback(t *testing.T) {
+	webSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Host {
+		case "judol-instan.site":
+			_, _ = w.Write([]byte(`<html><head><title>Slot Gacor Maxwin</title></head><body>RTP Live bonus new member bebas potongan.</body></html>`))
+		case "judol-lambat.site":
+			time.Sleep(220 * time.Millisecond)
+			_, _ = w.Write([]byte(`<html><head><title>Slot Gacor Maxwin</title></head><body>RTP Live bonus new member bebas potongan.</body></html>`))
+		default:
+			_, _ = w.Write([]byte(`<html><head><title>Situs Aman</title></head><body>Artikel teknologi biasa.</body></html>`))
+		}
+	}))
+	defer webSrv.Close()
+
+	st, err := store.New(filepath.Join(t.TempDir(), "blacklist.json"))
 	if err != nil {
-		t.Fatalf("query domain baru gagal: %v", err)
-	}
-	if len(respNew.Answer) != 1 {
-		t.Fatalf("jumlah answer domain baru = %d, ingin 1", len(respNew.Answer))
-	}
-	if gotIP := respNew.Answer[0].(*mdns.A).A.String(); gotIP != "93.184.216.34" {
-		t.Fatalf("upstream A record = %s, ingin 93.184.216.34", gotIP)
-	}
-	if gotTTL := respNew.Answer[0].Header().Ttl; gotTTL != 5 {
-		t.Fatalf("TTL domain baru = %d, ingin dibatasi menjadi 5 detik", gotTTL)
+		t.Fatalf("gagal membuat store: %v", err)
 	}
 
-	enq := insp.EnqueuedList()
-	if len(enq) != 1 || enq[0] != "domainbaru.com" {
-		t.Fatalf("daftar Enqueue Inspector = %v, ingin [domainbaru.com]", enq)
+	insp := inspector.New(st, inspector.WithURLBuilder(func(_ string) []string {
+		return []string{webSrv.URL}
+	}))
+	defer insp.Close()
+
+	upstreamAddr := startMockUpstream(t)
+	sinkholeAddr := freeLoopbackAddr(t)
+
+	srv, err := NewServer(sinkholeAddr, st, upstreamAddr)
+	if err != nil {
+		t.Fatalf("NewServer gagal: %v", err)
+	}
+	srv.SetInspector(insp)
+	srv.SetPreFlightTimeout(100 * time.Millisecond)
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- srv.ListenAndServe()
+	}()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+		<-errCh
+	})
+	<-srv.Ready()
+
+	client := &mdns.Client{Net: "udp", Timeout: 2 * time.Second}
+
+	// A. judol-instan.site selesai < 100ms -> pada query DNS PERTAMA langsung dibalas 0.0.0.0!
+	qFast := new(mdns.Msg)
+	qFast.SetQuestion("judol-instan.site.", mdns.TypeA)
+	respFast, _, err := client.Exchange(qFast, sinkholeAddr)
+	if err != nil || len(respFast.Answer) != 1 {
+		t.Fatalf("query judol-instan gagal: err=%v resp=%+v", err, respFast)
+	}
+	if gotIP := respFast.Answer[0].(*mdns.A).A.String(); gotIP != "0.0.0.0" {
+		t.Fatalf("query pertama judol-instan seharusnya langsung 0.0.0.0, malah dapat %s", gotIP)
+	}
+
+	// B. judol-lambat.site melebihi 100ms -> query pertama dapat IP upstream dengan TTL=0, lalu query kedua langsung 0.0.0.0.
+	qSlow := new(mdns.Msg)
+	qSlow.SetQuestion("judol-lambat.site.", mdns.TypeA)
+	respSlow1, _, err := client.Exchange(qSlow, sinkholeAddr)
+	if err != nil || len(respSlow1.Answer) != 1 {
+		t.Fatalf("query pertama judol-lambat gagal: err=%v resp=%+v", err, respSlow1)
+	}
+	if gotTTL := respSlow1.Answer[0].Header().Ttl; gotTTL != 0 {
+		t.Fatalf("TTL judol-lambat saat melewati pre-flight = %d, ingin 0", gotTTL)
+	}
+
+	// Tunggu probe background merampungkan pemindaian (~150ms sisa), lalu query ulang (setara Ctrl+R).
+	deadline := time.Now().Add(2 * time.Second)
+	for !st.IsBlocked("judol-lambat.site") {
+		if time.Now().After(deadline) {
+			t.Fatal("timeout menunggu background inspector memblokir judol-lambat.site")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	respSlow2, _, err := client.Exchange(qSlow, sinkholeAddr)
+	if err != nil || len(respSlow2.Answer) != 1 {
+		t.Fatalf("query kedua judol-lambat gagal: err=%v resp=%+v", err, respSlow2)
+	}
+	if gotIP := respSlow2.Answer[0].(*mdns.A).A.String(); gotIP != "0.0.0.0" {
+		t.Fatalf("query kedua judol-lambat seharusnya 0.0.0.0, dapat %s", gotIP)
 	}
 }

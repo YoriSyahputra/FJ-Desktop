@@ -44,20 +44,30 @@ mkdir -m 0755 -p \
   "${STAGE_DIR}/usr/share/doc/fj-desktop" \
   "${OUT_DIR}"
 
+# Paksa baseline ISA x86-64-v1 pada amd64 agar binary kompatibel di CPU non-AVX2.
+AMD64_BUILD_ENV=()
+if [[ "${ARCH}" == "amd64" ]]; then
+  AMD64_BUILD_ENV=(
+    GOAMD64=v1
+    CGO_CFLAGS="-march=x86-64 -mtune=generic"
+    CGO_CXXFLAGS="-march=x86-64 -mtune=generic"
+  )
+fi
+
 # Siapkan binary daemon (fj-desktop).
 if [[ -n "${BIN_PATH}" && -f "${BIN_PATH}" ]]; then
   cp "${BIN_PATH}" "${STAGE_DIR}/usr/bin/fj-desktop"
 else
-  CGO_ENABLED=0 GOOS=linux GOARCH="${ARCH}" \
+  env "${AMD64_BUILD_ENV[@]}" CGO_ENABLED=0 GOOS=linux GOARCH="${ARCH}" \
     go build -trimpath -ldflags="-s -w" -o "${STAGE_DIR}/usr/bin/fj-desktop" "${ROOT_DIR}"
 fi
 chmod 0755 "${STAGE_DIR}/usr/bin/fj-desktop"
 
-# Siapkan binary GUI native Fyne (fj-gui) yang memerlukan CGO + X11/OpenGL.
+# Siapkan binary GUI native Fyne (fj-gui) yang memerlukan CGO + X11/Wayland/OpenGL.
 if [[ -n "${GUI_BIN_PATH}" && -f "${GUI_BIN_PATH}" ]]; then
   cp "${GUI_BIN_PATH}" "${STAGE_DIR}/usr/bin/fj-gui"
 else
-  (cd "${ROOT_DIR}" && CGO_ENABLED=1 GOOS=linux GOARCH="${ARCH}" \
+  (cd "${ROOT_DIR}" && env "${AMD64_BUILD_ENV[@]}" CGO_ENABLED=1 GOOS=linux GOARCH="${ARCH}" \
     go build -trimpath -ldflags="-s -w" -o "${STAGE_DIR}/usr/bin/fj-gui" ./cmd/fj-gui)
 fi
 chmod 0755 "${STAGE_DIR}/usr/bin/fj-gui"

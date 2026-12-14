@@ -12,13 +12,11 @@ import (
 func TestBlocklistRefreshAndOfflineFallback(t *testing.T) {
 	cachePath := filepath.Join(t.TempDir(), "community_blacklist.txt")
 
-	// Pre-populate cache lama untuk memverifikasi fallback saat offline.
 	initialCache := "# HaGeZi sample\ncachedjudol.site\n0.0.0.0 hostsjudol.xyz\n"
 	if err := os.WriteFile(cachePath, []byte(initialCache), 0o644); err != nil {
 		t.Fatalf("gagal menulis cache awal: %v", err)
 	}
 
-	// Server gagal (500) -> cache lama harus tetap aktif tanpa error fatal.
 	failSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
 	}))
@@ -35,21 +33,49 @@ func TestBlocklistRefreshAndOfflineFallback(t *testing.T) {
 	if !bl.IsBlocked("cachedjudol.site") {
 		t.Fatal("cache lama tidak boleh hilang ketika Refresh gagal/offline")
 	}
+}
 
-	// Server sukses -> daftar diperbarui dan tersimpan ke cachePath.
-	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte("# Updated list\nnewgambling.homes\n||adblockslot.net^\n"))
+func TestBlocklistMultiURLFallbackAndHostsParsing(t *testing.T) {
+	cachePath := filepath.Join(t.TempDir(), "community_blacklist.txt")
+
+	// URL pertama mensimulasikan 404 (seperti endpoint lama yang berubah).
+	notFoundSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
 	}))
-	defer okSrv.Close()
+	defer notFoundSrv.Close()
 
-	bl2 := New(cachePath, okSrv.URL)
-	if err := bl2.Refresh(context.Background()); err != nil {
-		t.Fatalf("Refresh gagal: %v", err)
+	// URL fallback kedua menyajikan campuran format wildcard, plain domain, dan StevenBlack hosts.
+	fallbackSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`# Mixed format gambling blocklist
+127.0.0.1 localhost
+127.0.0.1 localhost.localdomain
+255.255.255.255 broadcasthost
+::1 ip6-localhost
+0.0.0.0 0.0.0.0
+0.0.0.0 007win.com
+*.wildcardslot.org
+plainjudol.homes
+||adblockslot.net^
+`))
+	}))
+	defer fallbackSrv.Close()
+
+	bl := New(cachePath, notFoundSrv.URL, fallbackSrv.URL)
+	if err := bl.Refresh(context.Background()); err != nil {
+		t.Fatalf("Refresh dengan fallback seharusnya sukses: %v", err)
 	}
-	if !bl2.IsBlocked("sub.newgambling.homes") || !bl2.IsBlocked("adblockslot.net") {
-		t.Fatal("domain baru dari Refresh seharusnya langsung terblokir")
+
+	if bl.Count() != 4 {
+		t.Fatalf("Count = %d, ingin 4 (entry localhost/broadcasthost harus diabaikan)", bl.Count())
 	}
-	if bl2.Count() != 2 {
-		t.Fatalf("Count = %d, ingin 2", bl2.Count())
+	for _, blocked := range []string{"007win.com", "rtp.wildcardslot.org", "plainjudol.homes", "adblockslot.net"} {
+		if !bl.IsBlocked(blocked) {
+			t.Errorf("domain %s seharusnya terblokir", blocked)
+		}
+	}
+	for _, safe := range []string{"localhost", "localhost.localdomain", "broadcasthost"} {
+		if bl.IsBlocked(safe) {
+			t.Errorf("entry sistem %s tidak boleh ikut terblokir", safe)
+		}
 	}
 }
