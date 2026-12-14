@@ -5,6 +5,13 @@ var DomainKeywords = []string{
 	"slot", "togel", "gacor", "maxwin", "sbobet", "judol", "casino", "poker", "parlay", "bet88", "slot88", "jp88", "bola77", "bola88", "toto88", "toto4d", "hoki88", "cuan88", "zeus88", "mahjong88",
 }
 
+// JudolInfraPrefixes menandai subdomain API backend jaringan judol white-label yang tetap dipanggil via DNS.
+var JudolInfraPrefixes = []string{
+	"jp-api.", "jackpot-api.", "rtp-api.", "slot-api.", "togel-api.",
+	"casino-api.", "bola-api.", "maxwin-api.", "gacor-api.", "pragmatic-api.",
+	"pgsoft-api.", "bo-api.", "judol-api.",
+}
+
 // AssetKeywords memberi bobot +2 poin per kecocokan unik pada atribut URL <script src> dan <link href> (deteksi SPA).
 var AssetKeywords = []string{
 	"slot-game", "cock-fight", "live-casino", "fish-hunter", "sportsbook", "togel-", "sabung-ayam", "pragmatic", "pgsoft", "rtp-slot",

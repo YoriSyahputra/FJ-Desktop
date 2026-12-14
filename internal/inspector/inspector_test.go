@@ -1,6 +1,8 @@
 package inspector
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"net/http"
 	"net/http/httptest"
@@ -281,5 +283,111 @@ drainLoop:
 		if IsWebCandidate(nonWeb) {
 			t.Errorf("IsWebCandidate(%q) = true, ingin false", nonWeb)
 		}
+	}
+}
+
+func gzipBytes(t *testing.T, raw []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gw := gzip.NewWriter(&buf)
+	if _, err := gw.Write(raw); err != nil {
+		t.Fatalf("gzip.Write gagal: %v", err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatalf("gzip.Close gagal: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func TestInspectorGzipAndCloudflareChallenge(t *testing.T) {
+	var seenAcceptEncoding string
+	var challengeHits atomic.Int32
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenAcceptEncoding = r.Header.Get("Accept-Encoding")
+
+		switch r.Host {
+		case "gzip-judol.site":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Content-Encoding", "gzip")
+			_, _ = w.Write(gzipBytes(t, []byte(`<html><head><title>Slot Gacor Maxwin</title></head><body>RTP Live bonus new member bebas potongan.</body></html>`)))
+
+		case "cerveceriaruas.com":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("cf-mitigated", "challenge")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`<html><head><title>Just a moment...</title></head><body>Checking your browser before accessing.</body></html>`))
+
+		case "waf-body.org":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`<html><body><script src="/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1"></script></body></html>`))
+
+		case "challenge-lifted.id":
+			n := challengeHits.Add(1)
+			if n == 1 {
+				w.Header().Set("cf-mitigated", "challenge")
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`<html><title>Just a moment...</title></html>`))
+				return
+			}
+			_, _ = w.Write([]byte(`<html><head><title>Portal Resmi</title></head><body><p>Artikel biasa.</p></body></html>`))
+
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ts.Close()
+
+	st, err := store.New(filepath.Join(t.TempDir(), "blacklist.json"))
+	if err != nil {
+		t.Fatalf("gagal membuat store: %v", err)
+	}
+
+	insp := New(
+		st,
+		WithURLBuilder(func(_ string) []string {
+			return []string{ts.URL}
+		}),
+	)
+	defer insp.Close()
+
+	ctx := context.Background()
+
+	// 1. Pastikan Accept-Encoding: gzip dikirim eksplisit dan payload gzip terdekode serta terblokir.
+	blocked, done := insp.InspectPreFlight(ctx, "gzip-judol.site", time.Second)
+	if !done || !blocked || !st.IsBlocked("gzip-judol.site") {
+		t.Fatalf("gzip-judol.site seharusnya terdekode dan terblokir: blocked=%v done=%v", blocked, done)
+	}
+	if seenAcceptEncoding != "gzip" {
+		t.Fatalf("Accept-Encoding = %q, ingin \"gzip\"", seenAcceptEncoding)
+	}
+
+	// 2. Cloudflare challenge (cf-mitigated + 403 Just a moment...) tidak boleh masuk safeCache dan ditandai unverified.
+	b2, d2 := insp.InspectPreFlight(ctx, "cerveceriaruas.com", time.Second)
+	if !d2 || b2 {
+		t.Fatalf("cerveceriaruas.com saat challenge tidak boleh langsung terblokir oleh HTML challenge: blocked=%v done=%v", b2, d2)
+	}
+	if insp.IsSafe("cerveceriaruas.com") {
+		t.Fatal("cerveceriaruas.com TIDAK BOLEH masuk safeCache saat kena challenge Cloudflare")
+	}
+	if !insp.IsUnverified("cerveceriaruas.com") {
+		t.Fatal("cerveceriaruas.com harus ditandai IsUnverified == true")
+	}
+
+	// 3. 503 dengan challenge-platform di body juga harus ditandai unverified dan bukan safeCache.
+	_, _ = insp.InspectPreFlight(ctx, "waf-body.org", time.Second)
+	if insp.IsSafe("waf-body.org") || !insp.IsUnverified("waf-body.org") {
+		t.Fatal("waf-body.org harus unverified dan tidak boleh masuk safeCache")
+	}
+
+	// 4. Saat challenge hilang di percobaan berikutnya, domain berubah dari unverified -> safe.
+	_, _ = insp.InspectPreFlight(ctx, "challenge-lifted.id", time.Second)
+	if !insp.IsUnverified("challenge-lifted.id") || insp.IsSafe("challenge-lifted.id") {
+		t.Fatal("percobaan pertama challenge-lifted.id harus unverified")
+	}
+	_, _ = insp.InspectPreFlight(ctx, "challenge-lifted.id", time.Second)
+	if !insp.IsSafe("challenge-lifted.id") || insp.IsUnverified("challenge-lifted.id") {
+		t.Fatal("percobaan kedua challenge-lifted.id harus masuk safeCache dan status unverified dihapus")
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/YoriSyahputra/FJ-Desktop/internal/analytics"
 	"github.com/YoriSyahputra/FJ-Desktop/internal/store"
 )
 
@@ -31,10 +32,16 @@ type Stats struct {
 	SessionBlockedCount uint64 `json:"session_blocked_count"`
 }
 
+// AnalyticsProvider menyediakan query data analitik kalender (day|week|month|year).
+type AnalyticsProvider interface {
+	Query(rangeType, dateStr string) (analytics.Report, error)
+}
+
 // Server menyediakan Local HTTP API + SSE stream untuk GUI native dan sensor browser.
 type Server struct {
 	store      *store.Store
 	blocklist  CountProvider
+	analytics  AnalyticsProvider
 	httpServer *http.Server
 }
 
@@ -78,11 +85,17 @@ func (s *Server) SetBlocklist(cp CountProvider) {
 	s.blocklist = cp
 }
 
+// SetAnalytics memasang provider analitik kalender untuk endpoint /api/analytics.
+func (s *Server) SetAnalytics(ap AnalyticsProvider) {
+	s.analytics = ap
+}
+
 // Handler mengembalikan http.Handler dengan seluruh route API yang terdaftar.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/health", s.handleHealth)
 	mux.HandleFunc("/api/stats", s.handleStats)
+	mux.HandleFunc("/api/analytics", s.handleAnalytics)
 	mux.HandleFunc("/api/logs", s.handleLogs)
 	mux.HandleFunc("/api/events", s.handleEvents)
 	mux.HandleFunc("/api/blacklist", s.handleBlacklist)
@@ -129,6 +142,25 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		WhitelistCount:      s.store.WhitelistCount(),
 		SessionBlockedCount: s.store.SessionBlocks(),
 	})
+}
+
+func (s *Server) handleAnalytics(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method tidak diizinkan")
+		return
+	}
+	if s.analytics == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "modul analitik belum aktif")
+		return
+	}
+
+	q := r.URL.Query()
+	report, err := s.analytics.Query(q.Get("range"), q.Get("date"))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, report)
 }
 
 func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {

@@ -13,7 +13,7 @@ import (
 
 const maxLogEntries = 100
 
-// defaultWhitelist berisi domain sistem aman yang selalu dikecualikan dari pemblokiran.
+// defaultWhitelist berisi domain sistem aman dan platform umum yang selalu dikecualikan dari pemblokiran.
 var defaultWhitelist = []string{
 	"localhost",
 	"google.com",
@@ -26,6 +26,25 @@ var defaultWhitelist = []string{
 	"cloudflare.com",
 	"1.1.1.1",
 	"8.8.8.8",
+	"pinterest.com",
+	"facebook.com",
+	"instagram.com",
+	"x.com",
+	"twitter.com",
+	"reddit.com",
+	"tiktok.com",
+	"whatsapp.com",
+	"telegram.org",
+	"t.me",
+	"discord.com",
+	"linkedin.com",
+	"microsoft.com",
+	"apple.com",
+	"mozilla.org",
+	"amazonaws.com",
+	"akamai.net",
+	"fastly.net",
+	"jsdelivr.net",
 }
 
 // BlockEvent merepresentasikan satu kejadian pemblokiran untuk riwayat log dan stream SSE.
@@ -51,6 +70,9 @@ type Store struct {
 
 	subsMu      sync.Mutex
 	subscribers map[chan BlockEvent]struct{}
+
+	onBlockMu sync.RWMutex
+	onBlock   func(BlockEvent)
 }
 
 // New membuat instance Store baru, memuat default whitelist, serta membaca
@@ -309,7 +331,21 @@ func (s *Store) RecordBlock(domain, source, reason string) BlockEvent {
 	}
 	s.subsMu.Unlock()
 
+	s.onBlockMu.RLock()
+	hook := s.onBlock
+	s.onBlockMu.RUnlock()
+	if hook != nil {
+		hook(ev)
+	}
+
 	return ev
+}
+
+// SetOnBlock mendaftarkan callback yang dipanggil setiap kali RecordBlock mencatat kejadian baru.
+func (s *Store) SetOnBlock(fn func(BlockEvent)) {
+	s.onBlockMu.Lock()
+	s.onBlock = fn
+	s.onBlockMu.Unlock()
 }
 
 // ListLogs mengembalikan salinan riwayat blokir terakhir (maksimal 100 entri).

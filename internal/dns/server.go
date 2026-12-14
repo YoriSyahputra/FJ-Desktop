@@ -3,12 +3,14 @@ package dns
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/YoriSyahputra/FJ-Desktop/internal/inspector"
 	"github.com/YoriSyahputra/FJ-Desktop/internal/store"
 	mdns "github.com/miekg/dns"
 )
@@ -37,6 +39,11 @@ type DomainInspector interface {
 	InspectPreFlight(ctx context.Context, domain string, maxWait time.Duration) (blocked bool, completed bool)
 }
 
+// UnverifiedChecker opsional diimplementasikan oleh inspector untuk menandai domain yang tertahan WAF/challenge.
+type UnverifiedChecker interface {
+	IsUnverified(domain string) bool
+}
+
 // Server menjalankan Local DNS Sinkhole (UDP & TCP) dengan Canary Anti-DoH,
 // pengecekan Store & Community Blocklist, serta Bounded Synchronous Pre-Flight Inspector.
 type Server struct {
@@ -44,6 +51,7 @@ type Server struct {
 	store            *store.Store
 	blocklist        BlockChecker
 	inspector        DomainInspector
+	correlation      *correlationTracker
 	upstreams        []string
 	preFlightTimeout time.Duration
 
@@ -76,6 +84,7 @@ func NewServer(addr string, s *store.Store, upstreams ...string) (*Server, error
 	srv := &Server{
 		addr:             addr,
 		store:            s,
+		correlation:      newCorrelationTracker(defaultCorrelationWindow),
 		upstreams:        ups,
 		preFlightTimeout: DefaultPreFlightTimeout,
 		udpClient:        &mdns.Client{Net: "udp", Timeout: 3 * time.Second},
@@ -196,9 +205,18 @@ func (s *Server) ServeDNS(w mdns.ResponseWriter, r *mdns.Msg) {
 			s.handleBlocked(w, r, q, norm, "dns", "local blacklist")
 			return
 		}
+		if prefix, isInfra := inspector.MatchJudolInfraPrefix(norm); isInfra {
+			s.handleBlockedNoWrite(q, norm, "judol-infra", fmt.Sprintf("judol backend infra (%s)", prefix))
+			s.correlateJudolInfra(norm)
+			_ = w.WriteMsg(buildSinkholeReply(r, q))
+			return
+		}
 		if s.blocklist != nil && s.blocklist.IsBlocked(norm) {
 			s.handleBlocked(w, r, q, norm, "blocklist", "community blocklist")
 			return
+		}
+		if isWebQueryType(q.Qtype) {
+			s.correlation.Record(norm)
 		}
 	}
 
@@ -247,15 +265,63 @@ func isWebQueryType(qtype uint16) bool {
 }
 
 func (s *Server) handleBlocked(w mdns.ResponseWriter, r *mdns.Msg, q mdns.Question, norm, source, reason string) {
+	s.handleBlockedNoWrite(q, norm, source, reason)
+	msg := buildSinkholeReply(r, q)
+	_ = w.WriteMsg(msg)
+}
+
+func (s *Server) handleBlockedNoWrite(q mdns.Question, norm, source, reason string) {
 	qtypeStr := mdns.TypeToString[q.Qtype]
 	if qtypeStr == "" {
 		qtypeStr = "OTHER"
 	}
 	log.Printf("[BLOCKED] %s (%s) [%s]", norm, qtypeStr, source)
 	s.store.RecordBlock(norm, source, reason)
+}
 
-	msg := buildSinkholeReply(r, q)
-	_ = w.WriteMsg(msg)
+// correlateJudolInfra mengaitkan query API judol dengan domain web yang diakses dalam 5 detik terakhir.
+func (s *Server) correlateJudolInfra(infraDomain string) {
+	if s.correlation == nil {
+		return
+	}
+
+	var isUnverifiedFn func(string) bool
+	var isSafeFn func(string) bool
+	if s.inspector != nil {
+		isSafeFn = s.inspector.IsSafe
+		if uc, ok := s.inspector.(UnverifiedChecker); ok {
+			isUnverifiedFn = uc.IsUnverified
+		}
+	}
+
+	candidate, ok := s.correlation.PickCandidate(isUnverifiedFn, isSafeFn)
+	if !ok {
+		return
+	}
+	if s.store.IsWhitelisted(candidate) {
+		return
+	}
+
+	if inspector.IsProtectedOfficialDomain(candidate) {
+		if s.correlation.shouldEmitOfficialAlert(candidate) {
+			reason := fmt.Sprintf("Situs resmi terindikasi injeksi: memicu API judol (%s)", infraDomain)
+			log.Printf("[CORRELATION] peringatan situs resmi domain=%s infra=%s", candidate, infraDomain)
+			s.store.RecordBlock(candidate, "compromised-official", reason)
+		}
+		return
+	}
+
+	if s.store.IsBlocked(candidate) {
+		return
+	}
+
+	reason := fmt.Sprintf("DNS correlation: memicu API judol (%s)", infraDomain)
+	if err := s.store.AddDomain(candidate); err != nil {
+		log.Printf("[CORRELATION] gagal menambah blacklist domain=%s: %v", candidate, err)
+		return
+	}
+	log.Printf("[CORRELATION] blokir otomatis domain=%s infra=%s", candidate, infraDomain)
+	s.store.RecordBlock(candidate, "dns-correlation", reason)
 }
 
 // buildSinkholeReply menyusun balasan 0.0.0.0 untuk A, :: untuk AAAA, dan NXDOMAIN untuk tipe lain.

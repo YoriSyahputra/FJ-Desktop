@@ -2,6 +2,7 @@ package inspector
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"fmt"
 	"io"
@@ -24,6 +25,7 @@ const (
 	DefaultPreFlightWait  = 1200 * time.Millisecond
 	MaxBodyBytes          = 256 * 1024
 	SafeCacheTTL          = 24 * time.Hour
+	UnverifiedCacheTTL    = 15 * time.Minute
 	OfficialAlertCooldown = 5 * time.Minute
 	ScoreThreshold        = 3
 	maxRedirectHops       = 5
@@ -123,6 +125,7 @@ type Inspector struct {
 
 	mu                 sync.RWMutex
 	safeCache          map[string]time.Time
+	unverifiedCache    map[string]time.Time
 	officialAlertCache map[string]time.Time
 	flights            map[string]*flight
 	closed             bool
@@ -153,6 +156,7 @@ func New(st *store.Store, opts ...Option) *Inspector {
 			return []string{"https://" + domain, "http://" + domain}
 		},
 		safeCache:          make(map[string]time.Time),
+		unverifiedCache:    make(map[string]time.Time),
 		officialAlertCache: make(map[string]time.Time),
 		flights:            make(map[string]*flight),
 		ctx:                ctx,
@@ -190,6 +194,20 @@ func (i *Inspector) IsSafe(domain string) bool {
 
 	i.mu.RLock()
 	exp, ok := i.safeCache[norm]
+	i.mu.RUnlock()
+
+	return ok && time.Now().Before(exp)
+}
+
+// IsUnverified memeriksa apakah domain tertahan challenge bot/WAF sehingga belum terverifikasi aman.
+func (i *Inspector) IsUnverified(domain string) bool {
+	norm := store.NormalizeDomain(domain)
+	if norm == "" {
+		return false
+	}
+
+	i.mu.RLock()
+	exp, ok := i.unverifiedCache[norm]
 	i.mu.RUnlock()
 
 	return ok && time.Now().Before(exp)
@@ -340,13 +358,13 @@ func (i *Inspector) inspectAndAct(domain string) bool {
 	probeCtx, cancel := context.WithTimeout(i.ctx, i.timeout)
 	defer cancel()
 
-	body, httpRedirects, finalDomain, err := i.fetchWithRedirects(probeCtx, domain)
+	body, httpRedirects, finalDomain, unverified, err := i.fetchWithRedirects(probeCtx, domain)
 	if err != nil && len(httpRedirects) == 0 {
 		return false
 	}
 
 	var res Result
-	if len(body) > 0 {
+	if len(body) > 0 && !unverified {
 		evalDomain := domain
 		if finalDomain != "" {
 			evalDomain = finalDomain
@@ -359,6 +377,12 @@ func (i *Inspector) inspectAndAct(domain string) bool {
 				res.Reasons = append([]string{"domain:" + joinLimit(origKws, 3)}, res.Reasons...)
 			}
 		}
+	} else if unverified {
+		// Tetap nilai keyword domain asal meski halaman tertahan WAF/challenge.
+		if origKws := MatchDomainKeywords(domain); len(origKws) > 0 {
+			res.Score += 2
+			res.Reasons = append(res.Reasons, "domain:"+joinLimit(origKws, 3))
+		}
 	}
 
 	allRedirects := mergeUniqueDomains(domain, httpRedirects, res.RedirectDomains)
@@ -366,13 +390,24 @@ func (i *Inspector) inspectAndAct(domain string) bool {
 
 	isJudol := res.Score >= ScoreThreshold || redirectJudol
 	if !isJudol {
-		if len(body) > 0 {
+		if unverified {
+			// Challenge/WAF terdeteksi: jangan masuk safeCache 24 jam, tandai sebagai unverified.
 			i.mu.Lock()
+			delete(i.safeCache, domain)
+			i.unverifiedCache[domain] = time.Now().Add(UnverifiedCacheTTL)
+			i.mu.Unlock()
+		} else if len(body) > 0 {
+			i.mu.Lock()
+			delete(i.unverifiedCache, domain)
 			i.safeCache[domain] = time.Now().Add(SafeCacheTTL)
 			i.mu.Unlock()
 		}
 		return false
 	}
+
+	i.mu.Lock()
+	delete(i.unverifiedCache, domain)
+	i.mu.Unlock()
 
 	// Jangan blokir permanen domain resmi (.go.id, .ac.id, dll.) yang terinjeksi; kirim peringatan khusus ke GUI.
 	if IsProtectedOfficialDomain(domain) {
@@ -466,10 +501,12 @@ func setAntiCloakingHeaders(req *http.Request) {
 	req.Header.Set("Referer", googleReferer)
 	req.Header.Set("Accept-Language", acceptLanguageID)
 	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+	// Paksa gzip eksplisit agar CDN/Cloudflare tidak mengirim zstd atau br mentah.
+	req.Header.Set("Accept-Encoding", "gzip")
 }
 
 // fetchWithRedirects mengirim HTTP GET dengan header anti-cloaking dan mengikuti rantai HTTP 30x secara terkontrol.
-func (i *Inspector) fetchWithRedirects(ctx context.Context, domain string) ([]byte, []string, string, error) {
+func (i *Inspector) fetchWithRedirects(ctx context.Context, domain string) ([]byte, []string, string, bool, error) {
 	var lastErr error
 
 	for _, startURL := range i.urlBuilder(domain) {
@@ -490,7 +527,7 @@ func (i *Inspector) fetchWithRedirects(ctx context.Context, domain string) ([]by
 			if err != nil {
 				// Jika sudah menangkap hop redirect sebelumnya namun domain tujuan gagal dihubungi, tetap kembalikan rantai redirect.
 				if len(redirects) > 0 {
-					return nil, redirects, curHost, nil
+					return nil, redirects, curHost, false, nil
 				}
 				lastErr = err
 				break
@@ -500,12 +537,12 @@ func (i *Inspector) fetchWithRedirects(ctx context.Context, domain string) ([]by
 				loc := strings.TrimSpace(resp.Header.Get("Location"))
 				_ = resp.Body.Close()
 				if loc == "" || hop == maxRedirectHops {
-					return nil, redirects, curHost, nil
+					return nil, redirects, curHost, false, nil
 				}
 
 				nextParsed, parseErr := req.URL.Parse(loc)
 				if parseErr != nil {
-					return nil, redirects, curHost, nil
+					return nil, redirects, curHost, false, nil
 				}
 
 				nextHost := store.NormalizeDomain(nextParsed.Hostname())
@@ -518,25 +555,71 @@ func (i *Inspector) fetchWithRedirects(ctx context.Context, domain string) ([]by
 				continue
 			}
 
-			data, readErr := io.ReadAll(io.LimitReader(resp.Body, MaxBodyBytes))
-			_ = resp.Body.Close()
+			data, readErr := readResponseBody(resp)
 			if readErr != nil {
 				lastErr = readErr
 				break
 			}
-			return data, redirects, curHost, nil
+			unverified := isBotChallengeResponse(resp.StatusCode, resp.Header, data)
+			return data, redirects, curHost, unverified, nil
 		}
 	}
 
 	if lastErr == nil {
 		lastErr = fmt.Errorf("gagal mengambil halaman %s", domain)
 	}
-	return nil, nil, domain, lastErr
+	return nil, nil, domain, false, lastErr
 }
 
 func (i *Inspector) fetchSingleHTML(ctx context.Context, domain string) ([]byte, error) {
-	body, _, _, err := i.fetchWithRedirects(ctx, domain)
+	body, _, _, unverified, err := i.fetchWithRedirects(ctx, domain)
+	if unverified {
+		return nil, err
+	}
 	return body, err
+}
+
+func readResponseBody(resp *http.Response) ([]byte, error) {
+	defer resp.Body.Close()
+	if strings.Contains(strings.ToLower(resp.Header.Get("Content-Encoding")), "gzip") {
+		gz, err := gzip.NewReader(io.LimitReader(resp.Body, MaxBodyBytes*2))
+		if err != nil {
+			return nil, err
+		}
+		defer gz.Close()
+		return io.ReadAll(io.LimitReader(gz, MaxBodyBytes))
+	}
+	return io.ReadAll(io.LimitReader(resp.Body, MaxBodyBytes))
+}
+
+// isBotChallengeResponse mendeteksi halaman proteksi anti-bot / WAF (Cloudflare challenge).
+func isBotChallengeResponse(statusCode int, headers http.Header, body []byte) bool {
+	if strings.Contains(strings.ToLower(headers.Get("cf-mitigated")), "challenge") {
+		return true
+	}
+	if statusCode == http.StatusForbidden || statusCode == http.StatusServiceUnavailable {
+		lowerBody := strings.ToLower(string(body))
+		if strings.Contains(lowerBody, "just a moment...") ||
+			strings.Contains(lowerBody, "cf-browser-verification") ||
+			strings.Contains(lowerBody, "challenge-platform") {
+			return true
+		}
+	}
+	return false
+}
+
+// MatchJudolInfraPrefix memeriksa apakah domain cocok dengan prefiks API backend jaringan judol.
+func MatchJudolInfraPrefix(domain string) (string, bool) {
+	norm := store.NormalizeDomain(domain)
+	if norm == "" {
+		return "", false
+	}
+	for _, prefix := range JudolInfraPrefixes {
+		if strings.HasPrefix(norm, prefix) || strings.Contains(norm, "."+prefix) {
+			return prefix, true
+		}
+	}
+	return "", false
 }
 
 func (i *Inspector) customURLBuilderHostIsLoopback(host string) bool {

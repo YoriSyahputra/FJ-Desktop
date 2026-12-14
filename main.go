@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/YoriSyahputra/FJ-Desktop/internal/analytics"
 	"github.com/YoriSyahputra/FJ-Desktop/internal/api"
 	"github.com/YoriSyahputra/FJ-Desktop/internal/blocklist"
 	dnsserver "github.com/YoriSyahputra/FJ-Desktop/internal/dns"
@@ -32,6 +33,17 @@ func main() {
 		log.Fatalf("gagal memuat store (%s): %v", *dataPath, err)
 	}
 
+	analyticsPath := filepath.Join(filepath.Dir(*dataPath), "analytics.json")
+	an, err := analytics.New(analyticsPath)
+	if err != nil {
+		log.Fatalf("gagal memuat analytics (%s): %v", analyticsPath, err)
+	}
+	st.SetOnBlock(func(ev store.BlockEvent) {
+		if ev.Source != "compromised-official" {
+			an.RecordNow()
+		}
+	})
+
 	cachePath := filepath.Join(filepath.Dir(*dataPath), "community_blacklist.txt")
 	bl := blocklist.New(cachePath, *blocklistURL)
 
@@ -42,6 +54,7 @@ func main() {
 		log.Fatalf("gagal menginisialisasi HTTP API (%s): %v", *apiAddr, err)
 	}
 	apiSrv.SetBlocklist(bl)
+	apiSrv.SetAnalytics(an)
 
 	dnsSrv, err := dnsserver.NewServer(*dnsAddr, st)
 	if err != nil {
@@ -96,6 +109,9 @@ func main() {
 		log.Printf("[DNS] error saat shutdown: %v", err)
 	}
 	insp.Close()
+	if err := an.Close(); err != nil {
+		log.Printf("[ANALYTICS] error saat flush akhir: %v", err)
+	}
 
 	wg.Wait()
 	log.Println("[MAIN] FJ-Desktop berhenti dengan bersih.")

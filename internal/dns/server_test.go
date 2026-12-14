@@ -285,3 +285,178 @@ func TestSyncPreFlightBlocksFirstQueryAndSlowFallback(t *testing.T) {
 		t.Fatalf("query kedua judol-lambat seharusnya 0.0.0.0, dapat %s", gotIP)
 	}
 }
+
+func TestJudolInfraBlockerAndCorrelation(t *testing.T) {
+	webSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Host {
+		case "cerveceriaruas.com", "korban-cf.com":
+			w.Header().Set("cf-mitigated", "challenge")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`<html><title>Just a moment...</title></html>`))
+		case "situs-aman.com":
+			_, _ = w.Write([]byte(`<html><head><title>Berita Teknologi</title></head><body>Artikel aman.</body></html>`))
+		case "contoh.go.id":
+			_, _ = w.Write([]byte(`<html><head><title>Portal Pemerintah</title></head><body>Layanan publik resmi.</body></html>`))
+		default:
+			_, _ = w.Write([]byte(`<html><head><title>Normal</title></head><body>Konten biasa.</body></html>`))
+		}
+	}))
+	defer webSrv.Close()
+
+	st, err := store.New(filepath.Join(t.TempDir(), "blacklist.json"))
+	if err != nil {
+		t.Fatalf("gagal membuat store: %v", err)
+	}
+
+	eventsCh, unsub := st.SubscribeEvents()
+	defer unsub()
+
+	insp := inspector.New(st, inspector.WithURLBuilder(func(_ string) []string {
+		return []string{webSrv.URL}
+	}))
+	defer insp.Close()
+
+	upstreamAddr := startMockUpstream(t)
+	sinkholeAddr := freeLoopbackAddr(t)
+
+	srv, err := NewServer(sinkholeAddr, st, upstreamAddr)
+	if err != nil {
+		t.Fatalf("NewServer gagal: %v", err)
+	}
+	srv.SetInspector(insp)
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- srv.ListenAndServe()
+	}()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+		<-errCh
+	})
+	<-srv.Ready()
+
+	client := &mdns.Client{Net: "udp", Timeout: 2 * time.Second}
+	queryDNS := func(domain string, qtype uint16) *mdns.Msg {
+		t.Helper()
+		q := new(mdns.Msg)
+		q.SetQuestion(mdns.Fqdn(domain), qtype)
+		resp, _, err := client.Exchange(q, sinkholeAddr)
+		if err != nil {
+			t.Fatalf("query %s gagal: %v", domain, err)
+		}
+		return resp
+	}
+	drainEvents := func() []store.BlockEvent {
+		var out []store.BlockEvent
+		deadline := time.After(300 * time.Millisecond)
+		for {
+			select {
+			case ev := <-eventsCh:
+				out = append(out, ev)
+			case <-deadline:
+				return out
+			}
+		}
+	}
+
+	// 1. Akses cerveceriaruas.com (kena Cloudflare challenge -> unverified, TTL=0) lalu situs-aman.com (safe).
+	respVictim := queryDNS("www.cerveceriaruas.com", mdns.TypeA)
+	if len(respVictim.Answer) != 1 || respVictim.Answer[0].Header().Ttl != 0 {
+		t.Fatalf("cerveceriaruas.com seharusnya diteruskan dengan TTL=0 saat unverified: %+v", respVictim)
+	}
+	if !insp.IsUnverified("cerveceriaruas.com") {
+		t.Fatal("cerveceriaruas.com harus berstatus unverified")
+	}
+	_ = queryDNS("situs-aman.com", mdns.TypeA)
+	if !insp.IsSafe("situs-aman.com") {
+		t.Fatal("situs-aman.com harus berstatus safe")
+	}
+
+	// Query infrastruktur non-web (cdn/static/fonts/img/assets/*.arpa) tidak boleh masuk kandidat korelasi.
+	_ = queryDNS("cdn.contoh-aman.com", mdns.TypeA)
+	_ = queryDNS("4.3.2.1.in-addr.arpa", mdns.TypeA)
+
+	// 2. Query jp-api.namesvr.com -> langsung sinkhole + korelasi memprioritaskan cerveceriaruas.com (unverified).
+	respInfra := queryDNS("jp-api.namesvr.com", mdns.TypeA)
+	if len(respInfra.Answer) != 1 || respInfra.Answer[0].(*mdns.A).A.String() != "0.0.0.0" {
+		t.Fatalf("jp-api.namesvr.com seharusnya di-sinkhole ke 0.0.0.0: %+v", respInfra)
+	}
+	if !st.IsBlocked("cerveceriaruas.com") {
+		t.Fatal("cerveceriaruas.com seharusnya otomatis diblokir oleh DNS correlation")
+	}
+	if st.IsBlocked("situs-aman.com") || st.IsBlocked("cdn.contoh-aman.com") {
+		t.Fatal("situs-aman.com dan cdn.contoh-aman.com tidak boleh ikut terblokir")
+	}
+
+	evs1 := drainEvents()
+	var sawInfra, sawCorr bool
+	for _, ev := range evs1 {
+		if ev.Domain == "jp-api.namesvr.com" && ev.Source == "judol-infra" {
+			sawInfra = true
+		}
+		if ev.Domain == "cerveceriaruas.com" && ev.Source == "dns-correlation" &&
+			ev.Reason == "DNS correlation: memicu API judol (jp-api.namesvr.com)" {
+			sawCorr = true
+		}
+	}
+	if !sawInfra || !sawCorr {
+		t.Fatalf("event SSE judol-infra/dns-correlation tidak lengkap: %+v", evs1)
+	}
+
+	// 3. Domain whitelist (pinterest.com) tidak pernah diblokir meski diikuti API judol.
+	// Kosongkan tracker dulu dengan mensimulasikan waktu kedaluwarsa > 5 detik.
+	srv.correlation.mu.Lock()
+	srv.correlation.entries = make(map[string]time.Time)
+	srv.correlation.mu.Unlock()
+
+	_ = queryDNS("pinterest.com", mdns.TypeA)
+	respInfra2 := queryDNS("rtp-api.shared.net", mdns.TypeAAAA)
+	if len(respInfra2.Answer) != 1 || respInfra2.Answer[0].(*mdns.AAAA).AAAA.String() != "::" {
+		t.Fatalf("rtp-api.shared.net (AAAA) seharusnya di-sinkhole ke ::: %+v", respInfra2)
+	}
+	if st.IsBlocked("pinterest.com") {
+		t.Fatal("pinterest.com (defaultWhitelist) TIDAK BOLEH diblokir")
+	}
+	_ = drainEvents()
+
+	// 4. Situs resmi (.go.id) tidak boleh diblokir permanen; hanya kirim event compromised-official.
+	_ = queryDNS("contoh.go.id", mdns.TypeA)
+	respInfra3 := queryDNS("slot-api.shared.net", mdns.TypeTXT)
+	if respInfra3.Rcode != mdns.RcodeNameError {
+		t.Fatalf("slot-api.shared.net (TXT) seharusnya NXDOMAIN, dapat rcode=%d", respInfra3.Rcode)
+	}
+	if st.IsBlocked("contoh.go.id") {
+		t.Fatal("contoh.go.id TIDAK BOLEH masuk blacklist permanen")
+	}
+	evs3 := drainEvents()
+	var sawOfficial bool
+	for _, ev := range evs3 {
+		if ev.Domain == "contoh.go.id" && ev.Source == "compromised-official" {
+			sawOfficial = true
+		}
+	}
+	if !sawOfficial {
+		t.Fatalf("event SSE compromised-official untuk contoh.go.id tidak ditemukan: %+v", evs3)
+	}
+
+	// 5. Uji auto-prune jendela 5 detik pada correlationTracker.
+	now := time.Now()
+	tracker := newCorrelationTracker(5 * time.Second)
+	tracker.nowFn = func() time.Time { return now }
+	tracker.Record("terlambat.com")
+	tracker.Record("fonts.terlambat.com")
+	tracker.Record("assets.terlambat.com")
+	tracker.Record("static.terlambat.com")
+	tracker.Record("img.terlambat.com")
+	tracker.Record("1.0.0.127.in-addr.arpa")
+
+	if got, ok := tracker.PickCandidate(nil, nil); !ok || got != "terlambat.com" {
+		t.Fatalf("kandidat dalam jendela = (%q, %v), ingin (\"terlambat.com\", true)", got, ok)
+	}
+	now = now.Add(6 * time.Second)
+	if got, ok := tracker.PickCandidate(nil, nil); ok {
+		t.Fatalf("kandidat melewati 5 detik seharusnya di-prune, masih dapat %q", got)
+	}
+}

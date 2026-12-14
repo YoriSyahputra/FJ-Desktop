@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/YoriSyahputra/FJ-Desktop/internal/analytics"
 	"github.com/YoriSyahputra/FJ-Desktop/internal/store"
 )
 
@@ -242,5 +243,59 @@ func TestBlockValidation(t *testing.T) {
 	h.ServeHTTP(recDel, httptest.NewRequest(http.MethodDelete, "/api/blacklist", nil))
 	if recDel.Code != http.StatusBadRequest {
 		t.Fatalf("DELETE tanpa domain -> status %d, ingin 400", recDel.Code)
+	}
+}
+
+func TestAnalyticsEndpointAndStoreHook(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.New(filepath.Join(dir, "blacklist.json"))
+	if err != nil {
+		t.Fatalf("gagal membuat store: %v", err)
+	}
+	an, err := analytics.New(filepath.Join(dir, "analytics.json"))
+	if err != nil {
+		t.Fatalf("gagal membuat analytics: %v", err)
+	}
+	defer func() { _ = an.Close() }()
+
+	st.SetOnBlock(func(ev store.BlockEvent) {
+		if ev.Source != "compromised-official" {
+			an.RecordNow()
+		}
+	})
+
+	srv, err := NewServer(DefaultAddr, st)
+	if err != nil {
+		t.Fatalf("gagal membuat api server: %v", err)
+	}
+	srv.SetAnalytics(an)
+	h := srv.Handler()
+
+	// Simulasikan blokir dari berbagai sumber; compromised-official tidak dihitung sebagai blokir.
+	st.RecordBlock("judol-a.site", "dns", "local blacklist")
+	st.RecordBlock("jp-api.namesvr.com", "judol-infra", "judol backend infra")
+	st.RecordBlock("cerveceriaruas.com", "dns-correlation", "DNS correlation")
+	st.RecordBlock("contoh.go.id", "compromised-official", "warning only")
+
+	today := time.Now().In(time.Local).Format("2006-01-02")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/analytics?range=day&date="+today, nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/analytics status = %d, ingin 200, body=%s", rec.Code, rec.Body.String())
+	}
+
+	var rep analytics.Report
+	if err := json.Unmarshal(rec.Body.Bytes(), &rep); err != nil {
+		t.Fatalf("gagal decode report analytics: %v", err)
+	}
+	if rep.Range != "day" || len(rep.Buckets) != 24 || rep.Total != 3 {
+		t.Fatalf("report analytics tidak sesuai: range=%s len=%d total=%d", rep.Range, len(rep.Buckets), rep.Total)
+	}
+
+	// Range tidak valid harus mengembalikan 400 Bad Request.
+	recBad := httptest.NewRecorder()
+	h.ServeHTTP(recBad, httptest.NewRequest(http.MethodGet, "/api/analytics?range=hourly", nil))
+	if recBad.Code != http.StatusBadRequest {
+		t.Fatalf("GET /api/analytics?range=hourly -> status %d, ingin 400", recBad.Code)
 	}
 }
